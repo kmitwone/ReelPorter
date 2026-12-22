@@ -69,11 +69,57 @@ def _job_dir(job: dict[str, Any]) -> Path:
 
 class JobManager:
     def __init__(self) -> None:
-        self._download_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reelporter-download")
+        # 线程池按上限开线程，真正的并发度由下面的信号量许可数决定；
+        # 改设置时只动许可数，既不用重建线程池，也不会打断正在跑的任务。
+        self._download_executor = ThreadPoolExecutor(
+            max_workers=config.DOWNLOAD_POOL_SIZE, thread_name_prefix="reelporter-download"
+        )
         self._merge_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="reelporter-merge")
         self._submit_lock = threading.Lock()
         self._enqueued: set[str] = set()
         self._started = False
+        # 下载并发闸门（计数信号量）：_dl_active 是当前占用数，_dl_target 是许可数。
+        # 全项目只有 set_download_workers() 会改 _dl_target。
+        self._dl_cv = threading.Condition()
+        self._dl_active = 0
+        self._dl_target = config.clamp_download_workers(
+            db.get_setting("download_workers", str(config.DOWNLOAD_WORKERS_DEFAULT))
+        )
+
+    # ---- 下载并发闸门 ----
+    def download_workers(self) -> int:
+        """当前生效的下载并发许可数。"""
+        with self._dl_cv:
+            return self._dl_target
+
+    def active_downloads(self) -> int:
+        """当前正在占位下载的任务数。"""
+        with self._dl_cv:
+            return self._dl_active
+
+    def set_download_workers(self, value: Any) -> int:
+        """调整下载并发许可数，返回收敛后的值。运行中的任务不会被中断。"""
+        n = config.clamp_download_workers(value, self.download_workers())
+        with self._dl_cv:
+            self._dl_target = n
+            # 调大时立刻唤醒排队的任务；调小时它们醒来会重新判断，等占位自然降下来。
+            self._dl_cv.notify_all()
+        return n
+
+    def _acquire_download_slot(self, job_id: str) -> bool:
+        """占一个下载位；占不到就在条件变量上等，等待期间被取消则返回 False。"""
+        with self._dl_cv:
+            while self._dl_active >= self._dl_target:
+                if db.is_cancel_requested(job_id):
+                    return False
+                self._dl_cv.wait(0.4)
+            self._dl_active += 1
+            return True
+
+    def _release_download_slot(self) -> None:
+        with self._dl_cv:
+            self._dl_active = max(0, self._dl_active - 1)
+            self._dl_cv.notify_all()
 
     def start(self) -> None:
         if self._started:
@@ -188,7 +234,14 @@ class JobManager:
         return refreshed
 
     def _run_guarded(self, job_id: str) -> None:
+        acquired = False
         try:
+            job = db.get_job(job_id)
+            # 合并任务走自己的单线程池，不占下载并发位。
+            if job and job["type"] != "merge":
+                acquired = self._acquire_download_slot(job_id)
+                if not acquired:
+                    return
             self._run_job(job_id)
         except Exception as exc:  # pragma: no cover - defensive last resort
             logger.exception("Job %s crashed", job_id)
@@ -201,6 +254,8 @@ class JobManager:
                 finished_at=time.time(),
             )
         finally:
+            if acquired:
+                self._release_download_slot()
             with self._submit_lock:
                 self._enqueued.discard(job_id)
 

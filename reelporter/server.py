@@ -94,6 +94,14 @@ def create_app(manager: JobManager | None = None) -> Flask:
     job_manager.start()
     app.extensions["job_manager"] = job_manager
 
+    def _settings_payload() -> dict:
+        return {
+            "download_workers": job_manager.download_workers(),
+            "active_downloads": job_manager.active_downloads(),
+            "download_workers_min": config.DOWNLOAD_WORKERS_MIN,
+            "download_workers_max": config.DOWNLOAD_WORKERS_MAX,
+        }
+
     @app.after_request
     def _headers(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -147,6 +155,18 @@ def create_app(manager: JobManager | None = None) -> Flask:
                 "data_dir": str(config.DATA_DIR),
             }
         )
+
+    @app.get("/api/settings")
+    def get_settings():
+        return jsonify({"ok": True, **_settings_payload()})
+
+    @app.put("/api/settings")
+    def put_settings():
+        body = _json_body()
+        if "download_workers" in body:
+            workers = job_manager.set_download_workers(body.get("download_workers"))
+            db.set_setting("download_workers", str(workers))
+        return jsonify({"ok": True, **_settings_payload()})
 
     @app.post("/api/parse")
     def parse():

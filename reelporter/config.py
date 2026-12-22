@@ -22,6 +22,25 @@ MAX_COOKIES_LENGTH = 30000
 MAX_COLLECTION_ITEMS = 3000
 # 自动分批下载时每个任务的集数。
 BATCH_SIZE = 200
+
+# 下载并发。
+# 线程池固定开 DOWNLOAD_POOL_SIZE 个线程，真正同时跑几个下载任务由信号量许可数决定，
+# 所以设置里调大 / 调小都不需要重建线程池，也不会打断正在跑的任务。
+DOWNLOAD_WORKERS_MIN = 1
+DOWNLOAD_WORKERS_MAX = 6
+DOWNLOAD_POOL_SIZE = 8
+
+
+def clamp_download_workers(value, default: int = 2) -> int:
+    """把任意输入收敛到合法的许可数，非法值退回 default。"""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(DOWNLOAD_WORKERS_MIN, min(DOWNLOAD_WORKERS_MAX, n))
+
+
+DOWNLOAD_WORKERS_DEFAULT = clamp_download_workers(os.environ.get("REELPORTER_DOWNLOAD_WORKERS"), 2)
 MAX_PROFILE_ITEMS = 60
 PARSE_TIMEOUT = float(os.environ.get("REELPORTER_PARSE_TIMEOUT", "75"))
 PARSE_TIMEOUT_GENERIC = float(os.environ.get("REELPORTER_PARSE_TIMEOUT_GENERIC", "120"))

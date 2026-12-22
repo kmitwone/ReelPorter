@@ -40,7 +40,7 @@
     jobSelection: new Set(),
     jobExpanded: new Set(),
     renderSig: {},
-    settings: { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "" },
+    settings: { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "", download_workers: 2 },
     pollTimer: null,
     jobRenderTimer: null,
     libRenderTimer: null,
@@ -78,6 +78,12 @@
       throw error;
     }
     return data;
+  }
+
+  function clampWorkers(value) {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n)) return 2;
+    return Math.min(6, Math.max(1, n));
   }
 
   function el(tag, className, text) {
@@ -264,6 +270,7 @@
           cookies_tiktok: typeof saved.cookies_tiktok === "string" ? saved.cookies_tiktok : "",
           cookies_hongguo: typeof saved.cookies_hongguo === "string" ? saved.cookies_hongguo : "",
           proxy: typeof saved.proxy === "string" ? saved.proxy : "",
+          download_workers: clampWorkers(saved.download_workers),
         };
       }
     } catch (_) { /* ignore corrupt settings */ }
@@ -279,6 +286,7 @@
     $("#optCookiesTiktok").value = state.settings.cookies_tiktok || "";
     $("#optCookiesHongguo").value = state.settings.cookies_hongguo || "";
     $("#optProxy").value = state.settings.proxy || "";
+    $("#optWorkers").value = state.settings.download_workers || 2;
     $("#settingsOverlay").hidden = false;
     $("#settingsDrawer").classList.add("is-open");
     $("#settingsDrawer").setAttribute("aria-hidden", "false");
@@ -302,8 +310,18 @@
       cookies_tiktok: $("#optCookiesTiktok").value.trim(),
       cookies_hongguo: $("#optCookiesHongguo").value.trim(),
       proxy,
+      download_workers: clampWorkers($("#optWorkers").value),
     };
     persistSettings();
+    // 并发是服务端的池子，改完要立刻推给后端；失败不拦住 Cookie 的保存。
+    api("/api/settings", { method: "PUT", body: { download_workers: state.settings.download_workers } })
+      .then((res) => {
+        if (res && typeof res.download_workers === "number") {
+          state.settings.download_workers = res.download_workers;
+          persistSettings();
+        }
+      })
+      .catch(() => { /* 服务未响应时保留本地值，下次打开再同步 */ });
     if (state.parsed && (hasCookieFor("tiktok") || hasCookieFor("hongguo"))) {
       const warnings = state.parsed.warnings || [];
       const tiktokNeedsCookie = warnings.some((w) => w.includes("播放需要登录"));
@@ -1797,10 +1815,22 @@
     bindEvents();
     // Browsers may restore textarea contents on refresh; pick those links back up.
     refreshQueueFromInput();
+    // 并发是服务端状态，以服务端为准同步一次，避免本机 localStorage 与服务端不一致。
+    syncServerSettings();
     await loadHealth();
     await Promise.all([loadJobs(), loadFiles()]);
     updateNavCounts();
     startPolling();
+  }
+
+  async function syncServerSettings() {
+    try {
+      const res = await api("/api/settings");
+      if (res && typeof res.download_workers === "number") {
+        state.settings.download_workers = clampWorkers(res.download_workers);
+        persistSettings();
+      }
+    } catch (_) { /* 服务未就绪时忽略，保存设置时会再次推送 */ }
   }
 
   init();

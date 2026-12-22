@@ -114,6 +114,11 @@ def init_db() -> None:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_items_job ON job_items(job_id, position);
                 CREATE INDEX IF NOT EXISTS idx_files_job ON files(job_id);
@@ -154,6 +159,25 @@ def _file_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     item["download_url"] = f"/api/files/{item['id']}/download"
     return item
+
+
+def get_setting(key: str, default: str = "") -> str:
+    """读取一条服务端设置。没有记录时返回 default。"""
+    init_db()
+    with _session() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    """写入一条服务端设置，重复写入覆盖旧值。"""
+    init_db()
+    with _session() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
 
 
 def create_job(
