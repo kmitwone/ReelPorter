@@ -1070,6 +1070,7 @@ class LazyResolver:
     def __init__(self, options: EngineOptions):
         self.options = options
         self._tiktok_session: tiktok.TikTokPlaybackSession | None = None
+        self._hongguo_catalogs: dict[str, dict[str, Any]] = {}
 
     def resolve(self, item: dict[str, Any], work_dir: Path) -> Any:
         if item.get("source") == "TikTokShortDramaClient":
@@ -1147,12 +1148,38 @@ class LazyResolver:
         info.tiktok_episode = item.get("episode")
         return info
 
+    def _lookup_hongguo_vid(self, item: dict[str, Any]) -> str:
+        """Re-fetch the Hongguo catalog with the configured cookie and look up one episode."""
+        series_id = str(item.get("series_id") or "").strip()
+        if not series_id or not self.options.cookies:
+            return ""
+        try:
+            episode = int(item.get("episode") or 0)
+        except (TypeError, ValueError):
+            episode = 0
+        if episode <= 0:
+            return ""
+        catalog = self._hongguo_catalogs.get(series_id)
+        if catalog is None:
+            try:
+                catalog = hongguo.fetch_catalog(series_id, self.options)
+            except hongguo.HongguoError:
+                catalog = {"episodes": []}
+            self._hongguo_catalogs[series_id] = catalog
+        for ep in catalog.get("episodes") or []:
+            if ep.get("episode") == episode:
+                return str(ep.get("vid") or "")
+        return ""
+
     def _resolve_hongguo(self, item: dict[str, Any], work_dir: Path) -> Any:
         vid = str(item.get("vid") or "").strip()
         if not vid:
+            vid = self._lookup_hongguo_vid(item)
+        if not vid:
             raise EngineError(
                 "这一集需要登录红果账号后才能取得播放地址；红果网页版仅前几集可免登录播放。"
-                "可以改选已解锁的集数，或在浏览器登录红果后把 Cookie 填到「解析设置 → Cookie」。",
+                "请在浏览器登录 hongguoduanju.com 后，把完整 Cookie 填到「解析设置 → Cookie」并重新解析该链接，"
+                "或改选已解锁的集数。如果已填写 Cookie，可能是该 Cookie 未登录红果或已失效。",
                 422,
                 "hongguo_login_required",
             )

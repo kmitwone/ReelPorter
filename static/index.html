@@ -237,9 +237,9 @@
         <small>指定后只使用该解析器；单个任务会记住创建时的设置。</small>
       </div>
       <div class="field">
-        <label for="optCookies">Cookie <span class="optional">可选</span></label>
-        <textarea id="optCookies" rows="4" spellcheck="false" placeholder="从浏览器复制的 Cookie 字符串，例如 SESSDATA=…; bili_jct=…"></textarea>
-        <small>仅用于访问你有权查看的内容，保存在本机数据库，不会上传到别处。TikTok 短剧下载必须填写：先在浏览器登录 TikTok，再按 F12 → Network → 任一 www.tiktok.com 请求 → 复制请求头里的完整 Cookie。</small>
+        <label for="optCookies">Cookie <span class="optional">可选 · 按平台填写</span></label>
+        <textarea id="optCookies" rows="4" spellcheck="false" placeholder="从浏览器复制的 Cookie 字符串，例如 SESSDATA=…; bili_jct=…，或 www.tiktok.com、hongguoduanju.com 的 Cookie"></textarea>
+        <small>仅用于访问你有权查看的内容，保存在本机数据库，不会上传到别处。需要登录才能解析或播放的平台才要填写，例如 TikTok 短剧（www.tiktok.com）和红果短剧（hongguoduanju.com）：先在浏览器登录对应平台，按 F12 → Network → 刷新该站点的任一请求 → 复制请求头里的完整 Cookie 粘贴到这里。这个输入框是通用的，填哪个平台的 Cookie 就用于哪个平台；切换平台时请替换为对应平台的 Cookie。普通 B 站视频通常不需要填写。</small>
       </div>
       <div class="field">
         <label for="optProxy">网络代理 <span class="optional">可选</span></label>

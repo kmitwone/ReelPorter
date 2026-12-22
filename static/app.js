@@ -267,12 +267,20 @@
       proxy,
     };
     persistSettings();
-    if (state.parsed && state.settings.cookies && (state.parsed.warnings || []).some((w) => w.includes("播放需要登录"))) {
-      state.parsed.warnings = state.parsed.warnings.filter((w) => !w.includes("播放需要登录"));
-      if (!state.parsed.warnings.some((w) => w.includes("已保存 TikTok Cookie"))) {
-        state.parsed.warnings.push("已保存 TikTok Cookie，下载时将用它获取每集播放地址。");
+    if (state.parsed && state.settings.cookies) {
+      const warnings = state.parsed.warnings || [];
+      const tiktokNeedsCookie = warnings.some((w) => w.includes("播放需要登录"));
+      const hongguoNeedsCookie = warnings.some((w) => w.includes("红果") && w.includes("需要登录"));
+      if (tiktokNeedsCookie) {
+        state.parsed.warnings = state.parsed.warnings.filter((w) => !w.includes("播放需要登录"));
+        if (!state.parsed.warnings.some((w) => w.includes("已保存 TikTok Cookie"))) {
+          state.parsed.warnings.push("已保存 TikTok Cookie，下载时将用它获取每集播放地址。");
+        }
+        state.parsed.requires_login = false;
       }
-      state.parsed.requires_login = false;
+      if (hongguoNeedsCookie && !state.parsed.warnings.some((w) => w.includes("已保存红果 Cookie"))) {
+        state.parsed.warnings.push("已保存 Cookie。红果短剧在解析时读取登录信息，请重新解析该链接以使用新的 Cookie。");
+      }
       renderResult();
     }
     closeSettings();
@@ -545,8 +553,8 @@
     if (parsed.warnings && parsed.warnings.length) {
       warn.innerHTML = "";
       warn.appendChild(el("span", "", parsed.warnings.join(" ")));
-      if ((parsed.warnings || []).some((w) => w.includes("TikTok"))) {
-        const btn = el("button", "link-btn", state.settings.cookies ? "更新 Cookie" : "填写 TikTok Cookie");
+      if ((parsed.warnings || []).some((w) => w.includes("TikTok") || w.includes("红果"))) {
+        const btn = el("button", "link-btn", state.settings.cookies ? "更新 Cookie" : "填写 Cookie");
         btn.type = "button";
         btn.addEventListener("click", openSettings);
         warn.appendChild(btn);
@@ -881,6 +889,14 @@
       toast("TikTok 短剧播放需要登录，请先填写已登录 TikTok 的浏览器 Cookie", "error");
       openSettings();
       return;
+    }
+    if (selected.some((it) => it.source === "HongguoShortDramaClient" && it.needs_login)) {
+      if (!state.settings.cookies) {
+        toast("红果短剧未登录只能播放前几集：请先在「解析设置 → Cookie」填写 hongguoduanju.com 的浏览器 Cookie 并重新解析，或只勾选已解锁的集数", "error");
+        openSettings();
+        return;
+      }
+      // 已填写 Cookie：先让后端在下载时用 Cookie 重新解析，若仍未解锁会给出明确提示。
     }
     const payload = {
       mode: state.mergeMode ? "merge" : "download",
