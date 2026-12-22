@@ -6,6 +6,12 @@
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const STORAGE_KEY = "reelporter-options-v1";
   const PARSE_ABORT_MS = 130000;
+  // 上千集的剧一次性渲染所有卡片会卡死页面，分批渲染，数字仍按真实总数显示。
+  const GRID_PAGE = 120;
+  // 单个任务的集数上限（与服务端 MAX_ITEMS_PER_JOB 对应），超过则按批拆分。
+  const BATCH_SIZE = 200;
+  // 视频库每页条数。文件会无限增长，不能一次全拉。
+  const LIB_PAGE = 60;
 
   const ICONS = {
     download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -39,6 +45,11 @@
     jobRenderTimer: null,
     libRenderTimer: null,
     parseTimer: null,
+    gridLimit: 120,
+    batchMode: true,
+    libQuery: "",
+    libSort: "recent",
+    libTotal: 0,
   };
 
   /* ------------------------------ Helpers ------------------------------ */
@@ -102,6 +113,15 @@
     const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     if (sameDay) return `今天 ${hhmm}`;
     return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+  }
+
+  // 一部剧的真实总集数：平台给的总数优先，至少不小于已加载条数。
+  // 上千集的剧列表可能分批加载，但这里返回的数字永远是完整数量。
+  function trueEpisodeTotal(parsed) {
+    if (!parsed) return 0;
+    const declared = Number(parsed.total_episodes) || 0;
+    const loaded = (parsed.items || []).length;
+    return Math.max(declared, loaded);
   }
 
   function toast(message, tone = "info") {
@@ -466,13 +486,21 @@
         warnings: [...(data.warnings || [])],
         cover: incoming[0].cover || null,
         requires_login: Boolean(data.requires_login),
+        // 平台给出的真实总集数。列表可能分批加载，这个数字不能变。
+        total_episodes: Number(data.total_episodes) || incoming.length,
       };
       state.selection.clear();
       state.mergeMode = false;
+      state.gridLimit = GRID_PAGE;
       applyMergeMode(false, false);
     } else {
       if (state.parsed.related || data.collection) state.parsed.related = null;
       (data.warnings || []).forEach((w) => { if (!state.parsed.warnings.includes(w)) state.parsed.warnings.push(w); });
+      // 多链接追加解析时，总数要累加，而不是被后一次的结果覆盖。
+      const declared = Number(data.total_episodes) || 0;
+      if (data.collection || declared > 1) {
+        state.parsed.total_episodes = (Number(state.parsed.total_episodes) || 0) + Math.max(declared, incoming.length);
+      }
       // 首次解析若没有封面（例如纯文字结果），后续解析要把封面补上，否则结果面板会一直停在占位图标。
       if (!state.parsed.cover) {
         const withCover = incoming.find((it) => it.cover);
@@ -559,10 +587,14 @@
     const totalDuration = parsed.items.reduce((acc, it) => acc + (Number(it.duration) || 0), 0);
     const collectionCount = groups.length;
     const summaryTail = `${totalDuration > 0 ? " · 总时长约 " + formatDuration(totalDuration) : ""}${collectionCount > 1 ? ` · 来自 ${collectionCount} 部剧 / ${collectionCount} 个链接` : ""}`;
+    // 真实总数来自平台（total_episodes），列表条数只是"已加载"。上千集的剧
+    // 也不会显示成"共 300 集"，数量永远不丢。
+    const trueTotal = trueEpisodeTotal(parsed);
+    const loadedNote = trueTotal > parsed.items.length ? `（已加载 ${parsed.items.length} 集）` : "";
     $("#resultSummary").textContent = multiGroup
-      ? `多剧解析 · 共 ${collectionCount} 部剧 / ${parsed.items.length} 集${summaryTail}`
+      ? `多剧解析 · 共 ${collectionCount} 部剧 / ${trueTotal} 集${summaryTail}`
       : isMulti
-        ? `${parsed.collection ? "合集 / 批量结果" : "解析结果"} · 共 ${parsed.items.length} 个视频${summaryTail}`
+        ? `${parsed.collection ? "合集 / 批量结果" : "解析结果"} · 共 ${trueTotal} 个视频${loadedNote}${summaryTail}`
         : `单个视频${parsed.items[0].duration ? " · 时长 " + formatDuration(parsed.items[0].duration) : ""} · 来源 ${parsed.items[0].source || parsed.source || "videodl"}`;
 
     const cover = $("#resultCover");
@@ -610,11 +642,7 @@
     if (multiGroup) {
       renderGroups(groups);
     } else {
-      const grid = $("#videoGrid");
-      grid.innerHTML = "";
-      groups[0].items.forEach((item, index) => {
-        grid.appendChild(buildCard(item, index + 1, { showGroupName: false }));
-      });
+      renderVideoGrid(groups[0].items);
     }
 
     updateSelectionUI();
@@ -641,6 +669,44 @@
       group.items.push(item);
     });
     return groups;
+  }
+
+  // 分批渲染：先画前 N 张卡片，剩下的按需追加。
+  // 选择状态是按 token 记的，不依赖 DOM，所以"全选"始终覆盖整部剧。
+  function renderVideoGrid(items) {
+    const grid = $("#videoGrid");
+    grid.innerHTML = "";
+    const limit = Math.min(state.gridLimit || GRID_PAGE, items.length);
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < limit; i += 1) {
+      frag.appendChild(buildCard(items[i], i + 1, { showGroupName: false }));
+    }
+    grid.appendChild(frag);
+    appendGridMore(grid, items, limit);
+  }
+
+  function appendGridMore(grid, items, rendered) {
+    const old = $("#gridMore");
+    if (old) old.remove();
+    if (items.length <= rendered) return;
+    const btn = el("button", "btn ghost grid-more", `显示更多（还剩 ${items.length - rendered} 集）`);
+    btn.type = "button";
+    btn.id = "gridMore";
+    btn.addEventListener("click", () => {
+      const from = rendered;
+      const to = Math.min(items.length, from + GRID_PAGE);
+      const frag = document.createDocumentFragment();
+      for (let i = from; i < to; i += 1) {
+        frag.appendChild(buildCard(items[i], i + 1, { showGroupName: false }));
+      }
+      btn.remove();
+      grid.appendChild(frag);
+      state.gridLimit = to;
+      appendGridMore(grid, items, to);
+      updateSelectionUI();
+      updateNavCounts();
+    });
+    grid.appendChild(btn);
   }
 
   function buildCard(item, episodeIndex, options = {}) {
@@ -820,6 +886,23 @@
       : `已选 ${selectedItems.length} / ${selectable.length} 项`;
     $("#selectionSummary").textContent = locked ? `${baseSummary} · ${locked} 集需登录不可选` : baseSummary;
 
+    // 超过单任务容量时才提示"自动分批"，否则这个开关没有意义。
+    const toggle = $("#batchToggle");
+    if (toggle) {
+      const needBatch = !state.mergeMode && selectedItems.length > BATCH_SIZE;
+      toggle.hidden = !needBatch;
+      const box = $("#batchMode");
+      if (box && box.checked !== state.batchMode) box.checked = state.batchMode;
+      const label = $("#batchSizeLabel");
+      if (label) label.textContent = String(BATCH_SIZE);
+      if (needBatch) {
+        const batches = Math.ceil(selectedItems.length / BATCH_SIZE);
+        $("#actionNote").textContent = state.batchMode
+          ? `将拆成 ${batches} 个任务，每批最多 ${BATCH_SIZE} 集`
+          : "整部剧放进一个任务，中途中断要整批重跑";
+      }
+    }
+
     // Cards
     $$(".video-card").forEach((card) => {
       const token = card.dataset.token;
@@ -946,34 +1029,57 @@
       openSettings();
       return;
     }
-    const payload = {
-      mode: state.mergeMode ? "merge" : "download",
-      title: state.mergeMode ? state.parsed.title : (selected.length === 1 ? selected[0].title : state.parsed.title),
-      options: options(),
-      items: selected.map((it) => ({
-        token: it.token,
-        title: it.title,
-        source: it.source,
-        page_url: it.page_url,
-        duration: it.duration,
-        cover: it.cover,
-        // 红果下载阶段要直接用这些字段取播放地址；不传的话任务只会剩一个 page_url。
-        vid: it.vid || "",
-        series_id: it.series_id || "",
-        episode: it.episode,
-        lazy: it.lazy,
-      })),
-    };
+    const toPayloadItem = (it) => ({
+      token: it.token,
+      title: it.title,
+      source: it.source,
+      page_url: it.page_url,
+      duration: it.duration,
+      cover: it.cover,
+      // 红果下载阶段要直接用这些字段取播放地址；不传的话任务只会剩一个 page_url。
+      vid: it.vid || "",
+      series_id: it.series_id || "",
+      episode: it.episode,
+      lazy: it.lazy,
+    });
+    const baseTitle = state.mergeMode
+      ? state.parsed.title
+      : (selected.length === 1 ? selected[0].title : state.parsed.title);
+    // 超过单任务容量时按批拆分：每批是独立任务、独立目录，失败只影响一批，
+    // 中断后也可以只重跑失败的批次。合并模式不允许拆分（必须一次拼完）。
+    const useBatching = state.batchMode && !state.mergeMode && selected.length > BATCH_SIZE;
+    const chunks = useBatching
+      ? Array.from({ length: Math.ceil(selected.length / BATCH_SIZE) }, (_, index) =>
+          selected.slice(index * BATCH_SIZE, (index + 1) * BATCH_SIZE))
+      : [selected];
+
     state.submitting = true;
     updateSelectionUI();
+    let created = 0;
     try {
-      const data = await api("/api/jobs", { method: "POST", body: payload });
-      toast(payload.mode === "merge" ? `合并任务已创建（${selected.length} 集）` : `下载任务已创建（${selected.length} 项）`, "success");
+      for (let index = 0; index < chunks.length; index += 1) {
+        const chunk = chunks[index];
+        const payload = {
+          mode: state.mergeMode ? "merge" : "download",
+          title: chunks.length > 1 ? `${baseTitle}（${index + 1}/${chunks.length}）` : baseTitle,
+          options: options(),
+          items: chunk.map(toPayloadItem),
+        };
+        const data = await api("/api/jobs", { method: "POST", body: payload });
+        created += 1;
+        if (data.job) upsertJob(data.job, true);
+      }
+      toast(
+        chunks.length > 1
+          ? `已拆成 ${chunks.length} 个任务（共 ${selected.length} 集）`
+          : (state.mergeMode ? `合并任务已创建（${selected.length} 集）` : `下载任务已创建（${selected.length} 项）`),
+        "success",
+      );
       // 保留已解析结果：切到任务页后回来仍能看到列表，需要清理时用「清除结果」按钮。
       switchView("tasks");
-      if (data.job) upsertJob(data.job, true);
     } catch (err) {
-      toast(err.message, "error");
+      toast(created ? `已创建 ${created} 个任务，后续批次失败：${err.message}` : err.message, "error");
+      if (created) switchView("tasks");
     } finally {
       state.submitting = false;
       if (state.parsed) updateSelectionUI();
@@ -1318,12 +1424,20 @@
   }
 
   /* ------------------------------ Library ------------------------------ */
-  async function loadFiles(showToast = false) {
+  async function loadFiles(showToast = false, append = false) {
     try {
-      const data = await api("/api/files?limit=300");
-      state.files = data.files || [];
-      const valid = new Set(state.files.map((f) => f.id));
-      state.libSelection = new Set([...state.libSelection].filter((id) => valid.has(id)));
+      const offset = append ? state.files.length : 0;
+      const params = new URLSearchParams({ limit: String(LIB_PAGE), offset: String(offset) });
+      if (state.libQuery) params.set("q", state.libQuery);
+      if (state.libSort) params.set("sort", state.libSort);
+      const data = await api(`/api/files?${params.toString()}`);
+      const incoming = data.files || [];
+      state.libTotal = Number(data.total) || incoming.length;
+      state.files = append ? state.files.concat(incoming) : incoming;
+      if (!append) {
+        const valid = new Set(state.files.map((f) => f.id));
+        state.libSelection = new Set([...state.libSelection].filter((id) => valid.has(id)));
+      }
       renderFiles();
       updateNavCounts();
       if (showToast) toast("视频库已刷新", "success");
@@ -1335,13 +1449,15 @@
   function renderFiles() {
     const grid = $("#libraryGrid");
     const files = state.files;
-    $("#libraryEmpty").hidden = files.length > 0;
-    $("#libraryToolbar").hidden = files.length === 0;
+    const total = Math.max(Number(state.libTotal) || 0, files.length);
+    $("#libraryEmpty").hidden = total > 0;
+    $("#libraryToolbar").hidden = total === 0;
 
     const totalSize = files.reduce((acc, f) => acc + (Number(f.size) || 0), 0);
     const mergedCount = files.filter((f) => f.kind === "merged").length;
     $("#libraryStats").innerHTML = "";
-    [["全部文件", files.length], ["合并成片", mergedCount], ["占用空间", formatBytes(totalSize)]].forEach(([label, value]) => {
+    // "全部文件"用服务端返回的真实总数，不受本页条数影响。
+    [["全部文件", total], ["合并成片", mergedCount], ["本页占用", formatBytes(totalSize)]].forEach(([label, value]) => {
       const box = el("div", "stat-box");
       box.appendChild(el("strong", "", String(value)));
       box.appendChild(el("span", "", label));
@@ -1350,6 +1466,16 @@
 
     grid.innerHTML = "";
     files.forEach((file) => grid.appendChild(buildLibraryCard(file)));
+    if (files.length < total) {
+      const more = el("button", "btn ghost grid-more", `加载更多（已显示 ${files.length} / ${total}）`);
+      more.type = "button";
+      more.id = "libLoadMore";
+      more.addEventListener("click", () => {
+        more.disabled = true;
+        loadFiles(false, true);
+      });
+      grid.appendChild(more);
+    }
     updateLibrarySelectionUI();
   }
 
@@ -1587,6 +1713,10 @@
       state.selection.clear();
       updateSelectionUI();
     });
+    $("#batchMode").addEventListener("change", (event) => {
+      state.batchMode = Boolean(event.target.checked);
+      updateSelectionUI();
+    });
     $("#expandAllGroups").addEventListener("click", () => setAllGroupsCollapsed(false));
     $("#collapseAllGroups").addEventListener("click", () => setAllGroupsCollapsed(true));
     $$("#mergeSwitch button").forEach((btn) => btn.addEventListener("click", () => applyMergeMode(btn.dataset.merge === "on")));
@@ -1630,6 +1760,22 @@
       if (event.target.checked) state.files.forEach((f) => state.libSelection.add(f.id));
       else state.libSelection.clear();
       updateLibrarySelectionUI();
+    });
+    // 搜索走服务端（库里可能有上千个文件，只筛已加载的会漏）。
+    let libSearchTimer = null;
+    $("#libSearch").addEventListener("input", (event) => {
+      const value = event.target.value.trim();
+      if (libSearchTimer) clearTimeout(libSearchTimer);
+      libSearchTimer = setTimeout(() => {
+        state.libQuery = value;
+        state.libSelection.clear();
+        loadFiles();
+      }, 280);
+    });
+    $("#libSort").addEventListener("change", (event) => {
+      state.libSort = event.target.value || "recent";
+      state.libSelection.clear();
+      loadFiles();
     });
     $("#libDownloadZip").addEventListener("click", downloadSelectedZip);
     $("#libDeleteSelected").addEventListener("click", deleteSelectedFiles);

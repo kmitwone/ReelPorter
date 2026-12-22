@@ -365,6 +365,12 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .action-info { display: flex; flex-direction: column; line-height: 1.4; min-width: 0; }
 .action-count { font-size: 14px; font-weight: 700; color: #fff; }
 .action-note { font-size: 12px; color: #a9beb6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 上千集时按批渲染，按钮占满一整行居中 */
+.grid-more { grid-column: 1 / -1; justify-self: center; margin: 10px 0 4px; }
+/* 自动分批开关：只在选中数超过单批容量时出现 */
+.batch-toggle { display: inline-flex; align-items: center; gap: 7px; margin-top: 4px; font-size: 12px; color: #cfe0d9; cursor: pointer; }
+.batch-toggle .custom-check { width: 15px; height: 15px; }
+.batch-toggle b { font-weight: 600; color: #fff; }
 .action-buttons { display: flex; align-items: center; gap: 10px; flex: none; }
 .action-bar .btn.ghost { border-color: rgba(255, 255, 255, .22); color: #dce6e1; height: 42px; }
 .action-bar .btn.ghost:hover { background: rgba(255, 255, 255, .1); color: #fff; }
@@ -464,6 +470,11 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .empty-state p { margin: 0 auto 18px; max-width: 360px; font-size: 13px; color: var(--muted); }
 
 .library-toolbar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 14px; background: var(--bg-panel); border: 1px solid var(--line); border-radius: 14px; flex-wrap: wrap; }
+/* 视频库搜索 / 排序：文件会无限增长，靠这两个 + 加载更多定位 */
+.lib-search { flex: 1 1 200px; min-width: 160px; height: 32px; padding: 0 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; font: inherit; font-size: 12.5px; color: var(--ink); }
+.lib-search:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.lib-search::placeholder { color: var(--muted-2); }
+.lib-sort { height: 32px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; font: inherit; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
 .library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
 .library-card { background: var(--bg-card); border: 1px solid var(--line); border-radius: 17px; overflow: hidden; box-shadow: var(--shadow-s); display: flex; flex-direction: column; transition: transform .16s, box-shadow .16s; }
 .library-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-m); }

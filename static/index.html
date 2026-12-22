@@ -160,6 +160,11 @@
             <div class="action-info">
               <span class="action-count" id="actionCount">已选 1 个片段</span>
               <span class="action-note" id="actionNote">将分别保存为独立文件</span>
+              <label class="batch-toggle" id="batchToggle" hidden>
+                <input type="checkbox" id="batchMode" checked>
+                <span class="custom-check"></span>
+                <span>自动分批（每 <b id="batchSizeLabel">200</b> 集一个任务）</span>
+              </label>
             </div>
             <div class="action-buttons">
               <button class="btn ghost" id="clearSelection" type="button">取消选择</button>
@@ -212,6 +217,12 @@
         <div class="library-toolbar" id="libraryToolbar" hidden>
           <label class="check-all"><input type="checkbox" id="libSelectAll"><span class="custom-check"></span><span>全选</span></label>
           <span class="select-summary" id="libSelectionSummary">已选 0 项</span>
+          <input class="lib-search" id="libSearch" type="search" spellcheck="false" placeholder="搜索文件名 / 剧名" aria-label="搜索视频库">
+          <select class="lib-sort" id="libSort" aria-label="排序方式">
+            <option value="recent">最新优先</option>
+            <option value="name">按名称</option>
+            <option value="size">按大小</option>
+          </select>
           <div class="toolbar-spacer"></div>
           <button class="btn secondary small" id="libDownloadZip" type="button" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14 8.5 10.5M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>

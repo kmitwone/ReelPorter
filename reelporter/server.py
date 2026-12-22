@@ -174,7 +174,12 @@ def create_app(manager: JobManager | None = None) -> Flask:
             limit = int(request.args.get("limit", "30"))
         except ValueError:
             limit = 30
-        return jsonify({"ok": True, "jobs": db.list_jobs(limit)})
+        try:
+            item_limit = int(request.args.get("item_limit", "200"))
+        except ValueError:
+            item_limit = 200
+        # 上千集的任务不把全部明细塞进列表响应；真实条数用 items_total 返回。
+        return jsonify({"ok": True, "jobs": db.list_jobs(limit, item_limit=item_limit)})
 
     @app.get("/api/jobs/<job_id>")
     def get_job(job_id: str):
@@ -215,10 +220,17 @@ def create_app(manager: JobManager | None = None) -> Flask:
     @app.get("/api/files")
     def files():
         try:
-            limit = int(request.args.get("limit", "200"))
+            limit = int(request.args.get("limit", "60"))
         except ValueError:
-            limit = 200
-        return jsonify({"ok": True, "files": db.list_files(limit)})
+            limit = 60
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except ValueError:
+            offset = 0
+        query = (request.args.get("q") or "").strip()
+        sort = request.args.get("sort") or "recent"
+        data = db.list_files(limit=limit, offset=offset, query=query, sort=sort)
+        return jsonify({"ok": True, **data})
 
     @app.get("/api/files/<file_id>/stream")
     def stream_file(file_id: str):

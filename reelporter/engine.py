@@ -738,6 +738,9 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
         warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取每集播放地址；如提示登录失效，请重新复制 Cookie。")
     if len(input_urls) > 1:
         warnings.append("一次解析一个链接；其余链接将在输入框里按顺序继续解析。")
+    # 真实总数优先用平台给的 totalEpisodeCount，绝不因为列表被安全阀截断而缩水。
+    total_episodes = int(catalog.get("total_expected") or 0) or len(items)
+    total_episodes = max(total_episodes, len(items))
     return {
         "input_url": input_urls[0],
         "url": url,
@@ -750,7 +753,8 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
         "related_collection": None,
         "truncated": bool(catalog.get("truncated")),
         "requires_login": not bool(options.cookie_tiktok),
-        "total_episodes": len(items),
+        "total_episodes": total_episodes,
+        "loaded_episodes": len(items),
         "drama_id": catalog["drama_id"],
         "warnings": warnings,
     }
@@ -827,6 +831,7 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
         "truncated": False,
         "requires_login": playable < total,
         "total_episodes": total,
+        "loaded_episodes": len(items),
         "playable_episodes": playable,
         "drama_id": catalog["series_id"],
         "warnings": warnings,
@@ -1067,6 +1072,9 @@ def parse_url(text: str, raw_options: dict[str, Any] | None = None) -> dict[str,
         "items": result_items,
         "related_collection": related,
         "truncated": truncated,
+        # 合集的总集数取平台给出的 count，避免列表被安全阀截断后总数跟着缩水。
+        "total_episodes": max(int((collection or {}).get("count") or 0), len(result_items)),
+        "loaded_episodes": len(result_items),
         "warnings": [],
     }
     if truncated:

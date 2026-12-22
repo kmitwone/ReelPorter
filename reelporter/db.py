@@ -267,7 +267,12 @@ def add_file(
         )
 
 
-def _job_to_dict(conn: sqlite3.Connection, row: sqlite3.Row, include_details: bool = True) -> dict[str, Any]:
+def _job_to_dict(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    include_details: bool = True,
+    item_limit: int | None = None,
+) -> dict[str, Any]:
     job = dict(row)
     try:
         stored = json.loads(job.pop("options_json", None) or "{}")
@@ -276,18 +281,23 @@ def _job_to_dict(conn: sqlite3.Connection, row: sqlite3.Row, include_details: bo
     job["cancel_requested"] = bool(job.get("cancel_requested"))
     job["options_summary"] = "自定义解析源" if stored.get("source") else ""
     if include_details:
-        items = conn.execute(
-            """
+        total_items = int(job.get("total_items") or 0)
+        sql = """
             SELECT id, job_id, position, title, source, page_url, vid, series_id, episode,
                    status, progress, message, file_id, error, duration, cover, lazy
             FROM job_items WHERE job_id = ? ORDER BY position
-            """,
-            (job["id"],),
-        ).fetchall()
+        """
+        if item_limit and total_items > item_limit:
+            # 列表接口只带前若干条，避免上千集任务把响应撑大；
+            # 真实条数放在 items_total，前端据此显示"共 N 集"，不会丢数量。
+            sql += f" LIMIT {int(item_limit)}"
+        items = conn.execute(sql, (job["id"],)).fetchall()
         files = conn.execute(
             _FILE_SELECT + " WHERE files.job_id = ? ORDER BY created_at, rowid", (job["id"],)
         ).fetchall()
         job["items"] = [dict(item) for item in items]
+        job["items_total"] = total_items
+        job["items_truncated"] = bool(item_limit and total_items > item_limit)
         job["files"] = [_file_to_dict(item) for item in files]
         video_files = [f for f in job["files"] if f["kind"] in ("video", "merged")]
         job["file_count"] = len(video_files)
@@ -318,13 +328,13 @@ def get_job_items_with_blob(job_id: str) -> list[dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
-def list_jobs(limit: int = 30) -> list[dict[str, Any]]:
+def list_jobs(limit: int = 30, item_limit: int | None = None) -> list[dict[str, Any]]:
     with _session() as conn:
         rows = conn.execute(
             "SELECT * FROM jobs WHERE hidden = 0 ORDER BY created_at DESC LIMIT ?",
             (max(1, min(limit, 100)),),
         ).fetchall()
-        return [_job_to_dict(conn, row) for row in rows]
+        return [_job_to_dict(conn, row, item_limit=item_limit) for row in rows]
 
 
 def hide_jobs(job_ids: list[str] | None = None) -> dict[str, int]:
@@ -374,12 +384,42 @@ _FILE_SELECT = """
 """
 
 
-def list_files(limit: int = 200) -> list[dict[str, Any]]:
+def list_files(
+    limit: int = 200,
+    offset: int = 0,
+    query: str = "",
+    sort: str = "recent",
+) -> dict[str, Any]:
+    """分页列出文件，并返回真实总数。
+
+    老实现固定最多给 500 条，超出部分静默消失；现在改成 offset 分页 + total，
+    前端可以「加载更多」，也不会丢文件。
+    """
+    limit = max(1, min(int(limit or 60), 200))
+    offset = max(0, int(offset or 0))
+    keyword = str(query or "").strip()
+    where = ""
+    params: list[Any] = []
+    if keyword:
+        like = f"%{keyword}%"
+        where = " WHERE (files.name LIKE ? OR files.title LIKE ?)"
+        params = [like, like]
+    order = {
+        "recent": " ORDER BY files.created_at DESC",
+        "name": " ORDER BY files.name COLLATE NOCASE ASC",
+        "size": " ORDER BY files.size DESC",
+    }.get(str(sort or ""), " ORDER BY files.created_at DESC")
     with _session() as conn:
+        total = conn.execute("SELECT COUNT(*) AS n FROM files" + where, params).fetchone()["n"]
         rows = conn.execute(
-            _FILE_SELECT + " ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 500)),)
+            _FILE_SELECT + where + order + " LIMIT ? OFFSET ?", [*params, limit, offset]
         ).fetchall()
-        return [_file_to_dict(row) for row in rows]
+        return {
+            "files": [_file_to_dict(row) for row in rows],
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+        }
 
 
 def get_file(file_id: str) -> dict[str, Any] | None:
