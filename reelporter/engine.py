@@ -1141,7 +1141,10 @@ class LazyResolver:
             raise EngineError(exc.message, 422, exc.code) from exc
         VideoInfo = _modules().VideoInfo
         episode_url = page_url or data.get("page_url") or "https://www.tiktok.com/"
+        # TikTok 的 CDN 对缺少登录 Cookie 的请求直接返回 403，只带 Referer 不够。
         headers = {"User-Agent": USER_AGENT, "Referer": episode_url}
+        if self.options.cookie_tiktok:
+            headers["Cookie"] = self.options.cookie_tiktok
         info = VideoInfo(
             source="WebMediaGrabber",
             title=item.get("title") or data.get("title") or f"TikTok 视频 {video_id}",
@@ -1173,7 +1176,10 @@ class LazyResolver:
             raise EngineError(exc.message, 422, exc.code) from exc
         VideoInfo = _modules().VideoInfo
         episode_url = item.get("page_url") or data.get("page_url") or "https://www.tiktok.com/"
+        # 同上：短剧 CDN 必须带登录 Cookie，否则 403 导致下载器产不出文件。
         headers = {"User-Agent": USER_AGENT, "Referer": episode_url}
+        if self.options.cookie_tiktok:
+            headers["Cookie"] = self.options.cookie_tiktok
         info = VideoInfo(
             source="WebMediaGrabber",
             title=item.get("title") or data.get("title") or "TikTok 短剧",

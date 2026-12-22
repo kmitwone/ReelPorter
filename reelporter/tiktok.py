@@ -396,6 +396,78 @@ def extract_item_struct(payload: Any) -> dict[str, Any] | None:
     return None
 
 
+# 短剧分集要用 /api/drama/episode/item_list/ 取。单条视频走的 /api/item/detail/
+# 对短剧集只会返回 200 + 空体，拿不到任何播放地址——这正是“没有返回这一集的
+# 播放数据”的来源。
+EPISODE_LIST_PATH = "/api/drama/episode/item_list/"
+_EPISODE_CACHE: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+_EPISODE_CACHE_MAX = 6
+
+
+def _episode_list_base() -> dict[str, str]:
+    return {
+        "aid": "1988",
+        "app_language": "en",
+        "app_name": "tiktok_web",
+        "channel": "tiktok_web",
+        "device_platform": "web_pc",
+        "language": "en",
+        "browser_language": "en-US",
+        "browser_name": "Mozilla",
+        "browser_online": "true",
+        "browser_platform": "Win32",
+        "region": "US",
+        "priority_region": "US",
+        "coverFormat": "2",
+        "video_encoding": "dash",
+    }
+
+
+def fetch_drama_episodes(drama_id: str, options, referer: str = "", ttl: float = 600.0) -> dict[str, dict[str, Any]]:
+    """Return {item_id: itemStruct} for one drama, straight from the episode-list API.
+
+   每一条 itemList 本身就是完整的集对象（含 id / desc / video.playAddr），
+    比走浏览器省下十几秒，也不受签名影响。同一部剧的多集在 TTL 内共用一次翻页结果。
+    """
+    drama_id = str(drama_id or "").strip()
+    if not drama_id:
+        return {}
+    cached = _EPISODE_CACHE.get(drama_id)
+    if cached and cached[0] > time.time():
+        return cached[1]
+    session = requests.Session()
+    page_referer = referer or f"https://www.tiktok.com/shortdrama/episode/{drama_id}/1"
+    items: dict[str, dict[str, Any]] = {}
+    cursor = "0"
+    for _ in range(40):
+        try:
+            data = _get_json(
+                session,
+                EPISODE_LIST_PATH,
+                {**_episode_list_base(), "dramaID": drama_id, "cursor": cursor, "count": "24"},
+                options,
+                page_referer,
+            )
+        except TikTokError:
+            break
+        if data.get("statusCode") not in (0, None):
+            break
+        page_items = data.get("itemList") or []
+        for item in page_items:
+            if isinstance(item, dict) and item.get("id"):
+                items[str(item["id"])] = item
+        next_cursor = str(data.get("cursor") or "")
+        if not data.get("hasMore") or not page_items or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    if items:
+        if len(_EPISODE_CACHE) >= _EPISODE_CACHE_MAX:
+            oldest = min(_EPISODE_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _EPISODE_CACHE.pop(oldest, None)
+        _EPISODE_CACHE[drama_id] = (time.time() + ttl, items)
+    return items
+
+
 def parse_cookie_header(raw: str) -> list[dict[str, Any]]:
     raw = str(raw or "").strip()
     if raw.lower().startswith("cookie:"):
@@ -680,7 +752,7 @@ class TikTokPlaybackSession:
         self._page = None
         self._started = False
         self._loaded = False
-        self._details: dict[str, dict[str, Any]] = {}
+        self._items: dict[str, dict[str, Any]] = {}
         self._last_url = ""
 
     def _ensure_started(self) -> None:
@@ -737,119 +809,104 @@ class TikTokPlaybackSession:
                 text = response.text()
                 if not text:
                     return
-                data = json.loads(text)
-                item = extract_item_struct(data)
+                item = extract_item_struct(json.loads(text))
                 if item and item.get("id"):
-                    self._details[str(item["id"])] = data
+                    self._items[str(item["id"])] = item
+            elif EPISODE_LIST_PATH in url:
+                text = response.text()
+                if not text:
+                    return
+                data = json.loads(text)
+                for item in data.get("itemList") or []:
+                    if isinstance(item, dict) and item.get("id"):
+                        self._items[str(item["id"])] = item
         except Exception:
             pass
 
-    def _wait_for_detail(self, item_id: str, timeout: float) -> dict[str, Any] | None:
+    def _wait_for_item(self, item_id: str, timeout: float) -> dict[str, Any] | None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if item_id in self._details:
-                return self._details[item_id]
+            if item_id in self._items:
+                return self._items[item_id]
             try:
-                self._page.wait_for_timeout(350)
+                self._page.wait_for_timeout(300)
             except Exception:
                 break
-        return self._details.get(item_id)
+        return self._items.get(item_id)
 
-    def _fetch_via_page_js(self, item_id: str) -> dict[str, Any] | None:
-        script = """
-        async (itemId) => {
-          const q = new URLSearchParams({
-            aid: '1988', app_language: 'en', app_name: 'tiktok_web', channel: 'tiktok_web',
-            device_platform: 'web_pc', language: 'en', itemId: itemId,
-            video_encoding: 'dash', coverFormat: '2', count: '1'
-          });
-          try {
-            const r = await fetch('/api/item/detail/?' + q.toString(), { credentials: 'include' });
-            const text = await r.text();
-            if (!text) return { status: r.status, empty: true };
-            try { return { status: r.status, data: JSON.parse(text) }; }
-            catch (e) { return { status: r.status, error: 'bad-json', sample: text.slice(0, 120) }; }
-          } catch (e) { return { status: 0, error: String(e) }; }
-        }
-        """
-        try:
-            result = self._page.evaluate(script, item_id)
-        except Exception:
-            return None
-        data = result.get("data") if isinstance(result, dict) else None
-        item = extract_item_struct(data)
-        if item:
-            self._details[item_id] = data
-            return data
-        return None
-
-    def get_detail(self, item_id: str, episode_url: str) -> dict[str, Any]:
-        self._ensure_started()
-        item_id = str(item_id)
-        if item_id in self._details:
-            return self._details[item_id]
-
-        if not self._loaded:
-            try:
-                self._page.goto(episode_url, wait_until="domcontentloaded", timeout=50000)
-            except Exception as exc:
-                raise TikTokError(f"打开 TikTok 剧集页面超时：{exc}", "tiktok_navigation_failed") from exc
-            self._loaded = True
-            detail = self._wait_for_detail(item_id, 16)
-            if detail:
-                return detail
-        else:
-            detail = self._fetch_via_page_js(item_id)
-            if detail:
-                return detail
-
-        # Fallback: navigate directly to the episode page and let its own XHR request fire.
+    def _open_episode(self, episode_url: str, item_id: str, timeout: float) -> dict[str, Any] | None:
+        """浏览器兜底：打开剧集页，让页面自己发 item_list 请求，再截获响应。"""
         try:
             self._page.goto(episode_url, wait_until="domcontentloaded", timeout=50000)
         except Exception as exc:
             raise TikTokError(f"打开 TikTok 剧集页面超时：{exc}", "tiktok_navigation_failed") from exc
-        detail = self._wait_for_detail(item_id, 12)
-        if detail:
-            return detail
-        detail = self._fetch_via_page_js(item_id)
-        if detail:
-            return detail
+        self._loaded = True
+        hit = self._wait_for_item(item_id, timeout)
+        if hit:
+            return hit
+        # 首屏只返回 24 集时，翻页由页面自身完成；刷新一次通常就能命中目标集。
         try:
-            page_text = self._page.locator("body").inner_text(timeout=3000)
+            self._page.reload(wait_until="domcontentloaded", timeout=45000)
+            return self._wait_for_item(item_id, 10)
         except Exception:
-            page_text = ""
-        if "log in to start watching" in page_text.lower() or "log in" in page_text.lower():
+            return None
+
+    def _page_text(self) -> str:
+        if self._page is None:
+            return ""
+        try:
+            return self._page.locator("body").inner_text(timeout=3000).lower()
+        except Exception:
+            return ""
+
+    def _item_for_episode(self, item_id: str, episode_url: str) -> dict[str, Any] | None:
+        """取一集的对象（含 video.playAddr）。优先走剧集列表接口，浏览器只做兜底。"""
+        drama_id = (match_shortdrama_url(episode_url) or {}).get("drama_id", "")
+        if drama_id:
+            try:
+                hit = fetch_drama_episodes(drama_id, self.options, episode_url).get(item_id)
+            except Exception:
+                hit = None
+            if hit:
+                return hit
+        self._ensure_started()
+        hit = self._items.get(item_id)
+        if hit:
+            return hit
+        return self._open_episode(episode_url, item_id, 16)
+
+    def get_detail(self, item_id: str, episode_url: str) -> dict[str, Any]:
+        """兼容旧调用：返回集对象本身（不再是 API 外层信封）。"""
+        item = self._item_for_episode(str(item_id), episode_url)
+        if not item:
             raise TikTokError(
-                "TikTok 登录态无效或已过期：页面仍提示登录。请在浏览器重新登录 TikTok 后，重新复制 Cookie 到「解析设置」。",
-                "tiktok_login_invalid",
+                "TikTok 没有返回这一集的播放数据：剧集列表里也没有这一集，"
+                "可能该集未在网页端公开、需要登录，或在 App 内解锁后才能观看。",
+                "tiktok_detail_empty",
             )
-        raise TikTokError(
-            "TikTok 没有返回这一集的播放数据，可能登录态失效、地区受限，或该集需要付费/解锁。",
-            "tiktok_detail_empty",
-        )
+        return item
 
     def resolve_episode(self, item: dict[str, Any]) -> dict[str, Any]:
         item_id = str(item.get("item_id") or "")
         episode_url = str(item.get("page_url") or "")
         if not item_id:
             raise TikTokError("短剧条目缺少视频 ID。", "tiktok_bad_item")
-        detail = self.get_detail(item_id, episode_url)
-        item_struct = extract_item_struct(detail)
+        item_struct = self._item_for_episode(item_id, episode_url)
         if not item_struct:
-            raise TikTokError("TikTok 未返回剧集详情。", "tiktok_detail_empty")
+            raise TikTokError(
+                "TikTok 没有返回这一集的播放数据：剧集列表里没有这一集。"
+                "可能该集未在网页端公开、需要登录，或在 App 内解锁后才能观看。",
+                "tiktok_detail_empty",
+            )
         urls = extract_playback_urls(item_struct)
         if not urls:
-            try:
-                page_text = self._page.locator("body").inner_text(timeout=3000)
-            except Exception:
-                page_text = ""
-            if "log in to start watching" in page_text.lower():
+            if "log in to start watching" in self._page_text():
                 raise TikTokError(
                     "TikTok 登录态无效或已过期：页面仍提示登录。请在浏览器重新登录 TikTok 后，重新复制 Cookie 到「解析设置」。",
                     "tiktok_login_invalid",
                 )
             raise TikTokError(
-                "TikTok 返回了剧集详情，但没有播放地址。请确认 Cookie 已登录且该集可正常播放（未付费/未地区限制）。",
+                "这一集拿到了详情但没有播放地址：通常需要付费/解锁，或该集在当前地区不可播放。",
                 "tiktok_no_playback",
             )
         video = item_struct.get("video") or {}
@@ -882,4 +939,4 @@ class TikTokPlaybackSession:
         self._stop_playwright()
         self._started = False
         self._loaded = False
-        self._details.clear()
+        self._items.clear()
