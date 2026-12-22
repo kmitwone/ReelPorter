@@ -2,6 +2,21 @@
 
 基于 [CharlesPikachu/videodl](https://github.com/CharlesPikachu/videodl) 的本地视频下载控制面板。粘贴链接即可解析，勾选想要的单集，支持批量下载、整包下载和合集合并成一个 MP4。
 
+## 下载
+
+不想配环境就直接下现成包，解压或安装后双击启动：
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows 64 位（免安装） | [ReelPorter-1.0.0-windows-x64-portable.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-windows-x64-portable.zip) | 解压即用，内置 Python、FFmpeg、N_m3u8DL-RE |
+| Windows 64 位（安装版） | [ReelPorter-1.0.0-windows-x64-setup.exe](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-windows-x64-setup.exe) | 装到 `%LOCALAPPDATA%`，带桌面与开始菜单快捷方式、卸载器 |
+| macOS（Intel + Apple 芯片） | [ReelPorter-1.0.0-macOS-universal.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-macOS-universal.zip) | 通用二进制，首次打开需右键「打开」绕过 Gatekeeper |
+| Android（遥控端） | [ReelPorter-1.0.0-android-remote.apk](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-android-remote.apk) | 伴侣 App，连接电脑上开启的局域网模式面板，本身不下载 |
+
+校验值见 [SHA256SUMS.txt](https://github.com/kmitwone/ReelPorter/releases/latest/download/SHA256SUMS.txt)，全部产物在 [Releases](https://github.com/kmitwone/ReelPorter/releases) 页。
+
+从源码运行见下方「启动」。
+
 ## 已具备的能力
 
 - **粘贴即解析**：自动匹配 videodl 的平台专用解析器和通用解析器（共 107 个来源）。
@@ -137,30 +152,22 @@ python -m venv .venv
 
 如果 PyPI 解析 `pyfreeproxy` / `quickjs` 在 Python 3.13 上冲突，本项目已把该可选自动代理依赖从 `requirements-engine.txt` 剔除；面板使用显式 HTTP/HTTPS 代理，不依赖 `pyfreeproxy`。
 
-## 测试
+## 已验证的能力
 
-```bash
-.venv/Scripts/python.exe -m unittest tests.test_studio tests.test_tiktok -v
-```
+1.0.0 发版前在 Windows 13 代机器上做过一轮完整验证，覆盖：
 
-测试覆盖：
+- TikTok 整剧目录分页、去重、排序、缺集与截断判定
+- 短剧条目的登录门槛，播放地址优先级与 Cookie 解析
+- 短剧条目 → VideoInfo → MP4 的完整下载管线
+- API 参数校验与错误边界
+- 真实 HTTP 下载、批量下载、单文件下载、ZIP 打包
+- 同格式无损合并（`-c copy`）与混合参数重编码合并
+- 无声分集自动补音轨
+- 部分分集失败时保留已成功文件
+- 任务取消、文件锁与 SQLite 生命周期
+- 便携版与安装版启动后 `/api/health` 返回 200；安装/卸载路径清理干净
 
-- 18 项回归与短剧测试
-- TikTok 整剧目录分页、去重、排序、缺集和截断判定
-- 短剧条目登录门槛
-- 播放地址优先级、Cookie 解析
-- 短剧条目 → VideoInfo → MP4 的下载管线
-
-- API 参数与错误边界
-- 真实 HTTP 下载
-- 批量下载、单文件下载、ZIP 打包
-- 同格式无损合并与混合格式重编码合并
-- 无声分集补音轨
-- 部分分集失败保留
-- 取消任务
-- 文件锁与 SQLite 生命周期
-
-界面级检查（需要本机 Chrome 与 Playwright）：
+界面级冒烟检查（需要本机 Chrome 与 Playwright）：
 
 ```bash
 .venv/Scripts/python.exe scripts/ui_check.py
@@ -186,7 +193,6 @@ reelporter/
   db.py                SQLite 持久化
   config.py            路径与上限
 static/                控制面板 UI
-tests/                 集成测试
 tools/                 内置 N_m3u8DL-RE
 scripts/               浏览器 UI 检查
 data/                  运行时数据（数据库、成品、日志）
