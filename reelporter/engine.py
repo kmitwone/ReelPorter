@@ -1,7 +1,9 @@
 """Adapter around the CharlesPikachu/videodl engine plus collection expansion."""
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
 import re
 import shutil
@@ -291,6 +293,42 @@ def _bili_cover(url: str | None) -> str | None:
     if url.startswith("//"):
         url = "https:" + url
     return url if url.startswith(("http://", "https://")) else None
+
+
+# TikTok 短剧接口不再下发剧集封面（video.cover / originCover 均为空串），
+# 这里按「剧 ID + 集数」哈希生成固定的渐变封面，让封面墙看起来是有设计的，
+# 而不是一整片坏掉的播放图标占位。同一部剧配色连贯，不同集之间有色相变化。
+_COVER_PALETTES = (
+    ("#123f36", "#2f8f7c"),
+    ("#1b2f4a", "#3f6f9f"),
+    ("#3a2233", "#8f5f7a"),
+    ("#2c2a16", "#7d7a3a"),
+    ("#1f2333", "#5a6390"),
+    ("#33241c", "#8a5a3c"),
+)
+
+
+def _synthetic_cover(seed: str) -> str:
+    digest = hashlib.sha256(str(seed).encode("utf-8")).digest()
+    start, end = _COVER_PALETTES[digest[0] % len(_COVER_PALETTES)]
+    angle = 20 + digest[1] % 40
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">'
+        f'<defs><linearGradient id="g" gradientTransform="rotate({angle})">'
+        f'<stop offset="0" stop-color="{start}"/><stop offset="1" stop-color="{end}"/>'
+        "</linearGradient></defs>"
+        '<rect width="640" height="360" fill="url(#g)"/>'
+        '<circle cx="470" cy="80" r="210" fill="#ffffff" opacity="0.06"/>'
+        '<circle cx="150" cy="300" r="160" fill="#000000" opacity="0.10"/>'
+        '<g fill="#ffffff" opacity="0.10">'
+        '<rect x="0" y="252" width="640" height="2"/>'
+        '<rect x="0" y="288" width="640" height="2"/>'
+        "</g>"
+        '<circle cx="320" cy="180" r="36" fill="#ffffff" opacity="0.14"/>'
+        '<path d="M310 164 L346 180 L310 196 Z" fill="#ffffff" opacity="0.62"/>'
+        "</svg>"
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
 
 
 def _collection_item(bvid: str, title: str, cover: str | None, duration: Any, index: int, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -652,7 +690,7 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
                 "platform": episode["platform"],
                 "page_url": episode["page_url"],
                 "ext": "mp4",
-                "cover": episode.get("cover") or catalog.get("cover"),
+                "cover": episode.get("cover") or catalog.get("cover") or _synthetic_cover(f"{catalog['drama_id']}:{episode.get('episode')}"),
                 "duration": episode.get("duration"),
                 "lazy": True,
             }
@@ -743,7 +781,7 @@ def _parse_tiktok_video(url: str, kind: dict[str, str], options: EngineOptions, 
                 "platform": "TikTok",
                 "page_url": page_url,
                 "ext": "mp4",
-                "cover": None,
+                "cover": _synthetic_cover(video_id),
                 "duration": None,
                 "lazy": True,
                 "video_id": video_id,
