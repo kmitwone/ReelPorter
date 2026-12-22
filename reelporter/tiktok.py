@@ -76,6 +76,17 @@ def classify_url(url: str) -> dict[str, str]:
     return {"kind": "unsupported", "video_id": "", "user": ""}
 
 
+def _cookie(options) -> str:
+    """TikTok needs its own cookie; generic slot is the fallback for old settings."""
+    if options is None:
+        return ""
+    return str(
+        getattr(options, "tiktok_cookies", "")
+        or getattr(options, "cookies", "")
+        or ""
+    ).strip()
+
+
 def _request_headers(options, referer: str) -> dict[str, str]:
     headers = {
         "User-Agent": UA,
@@ -83,8 +94,9 @@ def _request_headers(options, referer: str) -> dict[str, str]:
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": referer,
     }
-    if getattr(options, "cookies", ""):
-        headers["Cookie"] = options.cookies
+    cookies = _cookie(options)
+    if cookies:
+        headers["Cookie"] = cookies
     return headers
 
 
@@ -446,7 +458,7 @@ class TikTokProfileSession:
             if browser is None:
                 raise TikTokError(f"无法启动 Chrome / Edge 浏览器来读取 TikTok 主页：{last_error}", "tiktok_browser_failed")
             context = browser.new_context(user_agent=UA, locale="en-US", viewport={"width": 1366, "height": 900})
-            cookies = parse_cookie_header(getattr(self.options, "cookies", "") or "")
+            cookies = parse_cookie_header(_cookie(self.options) or "")
             if cookies:
                 context.add_cookies(cookies)
             page = context.new_page()
@@ -674,12 +686,13 @@ class TikTokPlaybackSession:
     def _ensure_started(self) -> None:
         if self._started:
             return
-        if not getattr(self.options, "cookies", ""):
+        cookie_text = _cookie(self.options)
+        if not cookie_text:
             raise TikTokError(
-                "TikTok 短剧播放需要登录。请先打开「解析设置 → Cookie」，粘贴已登录 TikTok 的浏览器 Cookie，再重新提交下载。",
+                "TikTok 短剧播放需要登录。请先打开「解析设置 → TikTok Cookie」，粘贴已登录 TikTok 的浏览器 Cookie，再重新提交下载。",
                 "tiktok_login_required",
             )
-        cookie_items = parse_cookie_header(self.options.cookies)
+        cookie_items = parse_cookie_header(cookie_text)
         if not cookie_items:
             raise TikTokError("Cookie 格式无法识别，请粘贴形如 name=value; name2=value2 的 Cookie 字符串。", "tiktok_cookie_invalid")
         try:

@@ -71,7 +71,8 @@ def init_db() -> None:
                     options_json TEXT NOT NULL DEFAULT '{}',
                     output_file_id TEXT,
                     error TEXT NOT NULL DEFAULT '',
-                    cancel_requested INTEGER NOT NULL DEFAULT 0
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS job_items (
@@ -82,6 +83,9 @@ def init_db() -> None:
                     title TEXT NOT NULL,
                     source TEXT NOT NULL DEFAULT '',
                     page_url TEXT NOT NULL DEFAULT '',
+                    vid TEXT NOT NULL DEFAULT '',
+                    series_id TEXT NOT NULL DEFAULT '',
+                    episode INTEGER,
                     status TEXT NOT NULL DEFAULT 'queued',
                     progress REAL NOT NULL DEFAULT 0,
                     message TEXT NOT NULL DEFAULT '',
@@ -114,7 +118,27 @@ def init_db() -> None:
                 CREATE INDEX IF NOT EXISTS idx_files_job ON files(job_id);
                 """
             )
+            _ensure_columns(conn)
         _INITIALIZED = True
+
+
+# 旧版本库不会自动长出新增列，这里统一补齐，避免启动时 PRAGMA 报 no such column。
+_EXTRA_COLUMNS = {
+    "jobs": {"hidden": "INTEGER NOT NULL DEFAULT 0"},
+    "job_items": {
+        "vid": "TEXT NOT NULL DEFAULT ''",
+        "series_id": "TEXT NOT NULL DEFAULT ''",
+        "episode": "INTEGER",
+    },
+}
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in _EXTRA_COLUMNS.items():
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, ddl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
 def _now() -> float:
@@ -141,8 +165,9 @@ def create_job(job_id: str, job_type: str, title: str, options: dict[str, Any], 
             conn.execute(
                 """
                 INSERT INTO job_items
-                    (id, job_id, position, token, title, source, page_url, status, duration, cover, lazy, info_blob)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+                    (id, job_id, position, token, title, source, page_url, vid, series_id, episode,
+                     status, duration, cover, lazy, info_blob)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 """,
                 (
                     item["id"],
@@ -152,6 +177,9 @@ def create_job(job_id: str, job_type: str, title: str, options: dict[str, Any], 
                     item["title"],
                     item.get("source", ""),
                     item.get("page_url", ""),
+                    item.get("vid", ""),
+                    item.get("series_id", ""),
+                    item.get("episode"),
                     item.get("duration"),
                     item.get("cover"),
                     1 if item.get("lazy") else 0,
@@ -238,8 +266,8 @@ def _job_to_dict(conn: sqlite3.Connection, row: sqlite3.Row, include_details: bo
     if include_details:
         items = conn.execute(
             """
-            SELECT id, job_id, position, title, source, page_url, status, progress, message,
-                   file_id, error, duration, cover, lazy
+            SELECT id, job_id, position, title, source, page_url, vid, series_id, episode,
+                   status, progress, message, file_id, error, duration, cover, lazy
             FROM job_items WHERE job_id = ? ORDER BY position
             """,
             (job["id"],),
@@ -281,9 +309,39 @@ def get_job_items_with_blob(job_id: str) -> list[dict[str, Any]]:
 def list_jobs(limit: int = 30) -> list[dict[str, Any]]:
     with _session() as conn:
         rows = conn.execute(
-            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 100)),)
+            "SELECT * FROM jobs WHERE hidden = 0 ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(limit, 100)),),
         ).fetchall()
         return [_job_to_dict(conn, row) for row in rows]
+
+
+def hide_jobs(job_ids: list[str] | None = None) -> dict[str, int]:
+    """Clear task cards without touching downloaded files in the library.
+
+    Rows are flagged instead of deleted: job_items/files reference jobs with
+    ON DELETE CASCADE, so a hard delete would wipe library records. Running
+    jobs are skipped and reported so the caller can tell the user why.
+    """
+    hidden = 0
+    skipped = 0
+    with _session() as conn:
+        if job_ids is None:
+            rows = conn.execute("SELECT id, status FROM jobs WHERE hidden = 0").fetchall()
+        else:
+            rows = []
+            for job_id in job_ids:
+                row = conn.execute(
+                    "SELECT id, status FROM jobs WHERE id = ? AND hidden = 0", (str(job_id),)
+                ).fetchone()
+                if row:
+                    rows.append(row)
+        for row in rows:
+            if row["status"] in ("queued", "running", "cancelling"):
+                skipped += 1
+                continue
+            conn.execute("UPDATE jobs SET hidden = 1 WHERE id = ?", (row["id"],))
+            hidden += 1
+    return {"hidden": hidden, "skipped": skipped}
 
 
 def pending_job_ids() -> list[str]:
@@ -361,7 +419,7 @@ def recover_interrupted_jobs() -> list[str]:
 
 def stats() -> dict[str, int]:
     with _session() as conn:
-        jobs = conn.execute("SELECT COUNT(*) AS n FROM jobs").fetchone()["n"]
+        jobs = conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE hidden = 0").fetchone()["n"]
         files = conn.execute("SELECT COUNT(*) AS n FROM files").fetchone()["n"]
         total_size = conn.execute("SELECT COALESCE(SUM(size), 0) AS n FROM files").fetchone()["n"]
         active = conn.execute(

@@ -183,6 +183,21 @@ def create_app(manager: JobManager | None = None) -> Flask:
             raise engine.EngineError("任务不存在。", 404, "not_found")
         return jsonify({"ok": True, "job": job})
 
+    @app.delete("/api/jobs")
+    def clear_jobs():
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        ids = body.get("ids")
+        if ids is None and not body.get("all"):
+            raise engine.EngineError("请指定要清除的任务，或传 all=true 清除全部。", 400, "bad_request")
+        if ids is not None:
+            if not isinstance(ids, list) or not ids:
+                raise engine.EngineError("请选择要清除的任务。", 400, "bad_request")
+            if len(ids) > 200:
+                raise engine.EngineError("一次最多清除 200 个任务。", 400, "bad_request")
+        result = db.hide_jobs(None if body.get("all") else [str(i) for i in ids])
+        return jsonify({"ok": True, **result})
+
     @app.post("/api/jobs/<job_id>/cancel")
     def cancel_job(job_id: str):
         job = job_manager.cancel(job_id)

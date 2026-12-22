@@ -245,9 +245,12 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .paste-bar .btn { height: 46px; padding: 0 24px; border-radius: 13px; min-width: 148px; }
 .paste-bar .btn.is-busy svg { animation: spin .8s linear infinite; }
 .url-queue { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 22px 16px; }
-.queue-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 230px; padding: 4px 8px 4px 10px; border-radius: 8px; background: var(--bg-soft); font-size: 11.5px; color: var(--ink-2); }
+.queue-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 230px; padding: 4px 8px 4px 10px; border-radius: 8px; border: 1px solid transparent; background: var(--bg-soft); font: inherit; font-size: 11.5px; color: var(--ink-2); cursor: pointer; transition: border-color .15s, background .15s, opacity .15s; }
+.queue-chip:hover { border-color: var(--line-strong); background: var(--bg-card); opacity: 1; }
+.queue-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .queue-chip.is-current { background: var(--accent-soft); color: #8e3f16; font-weight: 600; }
-.queue-chip.is-done { opacity: .5; text-decoration: line-through; }
+.queue-chip.is-done { opacity: .55; text-decoration: line-through; }
+.queue-chip.is-done:hover { text-decoration: none; }
 .queue-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-chip i { font-style: normal; flex: none; font-family: var(--font-mono); font-size: 10px; opacity: .7; }
 
@@ -418,7 +421,7 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .job-percent { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--ink-2); flex: none; }
 .job-error { margin-top: 10px; padding: 9px 12px; border-radius: 10px; background: var(--red-soft); color: #8d332a; font-size: 12.5px; line-height: 1.65; word-break: break-word; }
 
-.job-parts { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.job-parts { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .job-part { display: flex; align-items: center; gap: 9px; font-size: 12.5px; min-width: 0; }
 .job-part-dot { width: 7px; height: 7px; border-radius: 50%; background: #c9c2b3; flex: none; }
 .job-part.is-completed .job-part-dot { background: #3a9a81; }
@@ -427,6 +430,24 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .job-part-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); flex: 1; min-width: 0; }
 .job-part-msg { color: var(--muted); font-size: 11.5px; flex: none; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-part.is-failed .job-part-msg { color: var(--red); }
+
+/* 任务明细折叠：默认只露前 3 集，展开后在卡片内滚动，百集任务也不会撑爆页面 */
+.job-detail { margin-top: 12px; border-top: 1px dashed var(--line); }
+.job-detail-head { width: 100%; display: flex; align-items: center; gap: 8px; padding: 9px 0 2px; border: 0; background: none; font: inherit; font-size: 12.5px; color: var(--ink-2); cursor: pointer; text-align: left; }
+.job-detail-head:hover { color: var(--ink); }
+.job-detail-chevron { display: inline-flex; flex: none; width: 14px; height: 14px; color: var(--muted); transition: transform .18s ease; }
+.job-detail-chevron svg { width: 14px; height: 14px; }
+.job-detail.is-open .job-detail-chevron { transform: rotate(90deg); }
+.job-detail-label { font-weight: 600; }
+.job-detail-tail { margin-left: auto; font-size: 11.5px; color: var(--muted); flex: none; }
+.job-parts.is-scroll { max-height: 300px; overflow-y: auto; padding-right: 6px; }
+.job-detail-more { align-self: flex-start; margin-top: 4px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; font: inherit; font-size: 11.5px; color: var(--ink-2); cursor: pointer; }
+.job-detail-more:hover { border-color: #b9cfc6; color: var(--green); }
+
+.jobs-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; padding: 10px 16px; border-radius: 13px; background: var(--bg-panel); border: 1px solid var(--line); }
+.job-check { display: inline-flex; align-items: center; flex: none; cursor: pointer; }
+.job-check .custom-check { width: 17px; height: 17px; }
+.job-card.is-picked { border-color: #b7cdc4; box-shadow: 0 0 0 3px rgba(31, 111, 92, .08), var(--shadow-s); }
 
 .job-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 11px 20px; background: #faf8f2; border-top: 1px solid var(--line); }
 .job-files { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }

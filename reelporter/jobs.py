@@ -79,6 +79,11 @@ class JobManager:
                 "page_url": str(raw.get("page_url") or ""),
                 "duration": raw.get("duration"),
                 "cover": raw.get("cover"),
+                # 红果等平台下载时需要分集媒体 id 和剧集号，光有 page_url 会令下载阶段重新猜；
+                # 这里原样落库，避免任务创建后丢失分集信息。
+                "vid": str(raw.get("vid") or ""),
+                "series_id": str(raw.get("series_id") or ""),
+                "episode": raw.get("episode"),
                 "lazy": 1 if (info is None or bool(raw.get("lazy"))) else 0,
                 "info_blob": pickle.dumps(info, protocol=5) if info is not None else None,
             }
@@ -98,6 +103,8 @@ class JobManager:
         stored_options = {
             "source": options.source,
             "cookies": options.cookies,
+            "cookies_tiktok": options.tiktok_cookies,
+            "cookies_hongguo": options.hongguo_cookies,
             "proxy": options.proxy,
             "common_only": options.common_only,
         }

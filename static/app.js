@@ -31,8 +31,10 @@
     jobs: [],
     files: [],
     libSelection: new Set(),
+    jobSelection: new Set(),
+    jobExpanded: new Set(),
     renderSig: {},
-    settings: { source: "", cookies: "", proxy: "" },
+    settings: { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "" },
     pollTimer: null,
     jobRenderTimer: null,
     libRenderTimer: null,
@@ -117,8 +119,17 @@
     return {
       source: state.settings.source || "",
       cookies: state.settings.cookies || "",
+      cookies_tiktok: state.settings.cookies_tiktok || "",
+      cookies_hongguo: state.settings.cookies_hongguo || "",
       proxy: state.settings.proxy || "",
     };
+  }
+
+  // 该平台是否已经有可用的登录 Cookie（平台专用优先，通用兜底）
+  function hasCookieFor(platform) {
+    if (platform === "tiktok") return Boolean(state.settings.cookies_tiktok || state.settings.cookies);
+    if (platform === "hongguo") return Boolean(state.settings.cookies_hongguo || state.settings.cookies);
+    return Boolean(state.settings.cookies);
   }
 
   /* ------------------------------ Navigation ------------------------------ */
@@ -230,6 +241,8 @@
         state.settings = {
           source: typeof saved.source === "string" ? saved.source : "",
           cookies: typeof saved.cookies === "string" ? saved.cookies : "",
+          cookies_tiktok: typeof saved.cookies_tiktok === "string" ? saved.cookies_tiktok : "",
+          cookies_hongguo: typeof saved.cookies_hongguo === "string" ? saved.cookies_hongguo : "",
           proxy: typeof saved.proxy === "string" ? saved.proxy : "",
         };
       }
@@ -243,6 +256,8 @@
   function openSettings() {
     $("#optSource").value = state.settings.source || "";
     $("#optCookies").value = state.settings.cookies || "";
+    $("#optCookiesTiktok").value = state.settings.cookies_tiktok || "";
+    $("#optCookiesHongguo").value = state.settings.cookies_hongguo || "";
     $("#optProxy").value = state.settings.proxy || "";
     $("#settingsOverlay").hidden = false;
     $("#settingsDrawer").classList.add("is-open");
@@ -264,10 +279,12 @@
     state.settings = {
       source: $("#optSource").value || "",
       cookies: $("#optCookies").value.trim(),
+      cookies_tiktok: $("#optCookiesTiktok").value.trim(),
+      cookies_hongguo: $("#optCookiesHongguo").value.trim(),
       proxy,
     };
     persistSettings();
-    if (state.parsed && state.settings.cookies) {
+    if (state.parsed && (hasCookieFor("tiktok") || hasCookieFor("hongguo"))) {
       const warnings = state.parsed.warnings || [];
       const tiktokNeedsCookie = warnings.some((w) => w.includes("播放需要登录"));
       const hongguoNeedsCookie = warnings.some((w) => w.includes("红果") && w.includes("需要登录"));
@@ -279,7 +296,7 @@
         state.parsed.requires_login = false;
       }
       if (hongguoNeedsCookie && !state.parsed.warnings.some((w) => w.includes("已保存红果 Cookie"))) {
-        state.parsed.warnings.push("已保存 Cookie。红果短剧在解析时读取登录信息，请重新解析该链接以使用新的 Cookie。");
+        state.parsed.warnings.push("已保存红果 Cookie。红果短剧在解析时读取登录信息，请重新解析该链接以使用新的 Cookie。");
       }
       renderResult();
     }
@@ -313,7 +330,8 @@
     wrap.innerHTML = "";
     state.queue.forEach((entry, index) => {
       if (!chips) return;
-      const chip = el("span", `queue-chip is-${entry.status}`);
+      const chip = el("button", `queue-chip is-${entry.status}`);
+      chip.type = "button";
       chip.appendChild(el("i", "", entry.status === "done" ? "OK" : entry.status === "error" ? "!" : entry.status === "parsing" ? "…" : String(index + 1).padStart(2, "0")));
       let label = entry.url;
       try {
@@ -321,7 +339,18 @@
         label = `${u.hostname.replace(/^www\./, "")}${u.pathname.length > 1 ? u.pathname.slice(0, 26) : ""}`;
       } catch (_) { /* keep raw */ }
       chip.appendChild(el("span", "", label));
-      chip.title = entry.url;
+      chip.title = `${entry.url}\n点击可填回解析框`;
+      // 已解析的链接会变成带删除线的灰色芯片，之前点不动就等于链接彻底丢了。
+      // 现在任何状态的芯片都能一键把地址填回输入框，方便再次解析。
+      chip.addEventListener("click", () => {
+        const input = $("#urlInput");
+        input.value = entry.url;
+        refreshQueueFromInput();
+        hideError();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        toast("已填回解析框，点击「解析链接」即可重新解析");
+      });
       wrap.appendChild(chip);
     });
     const count = state.queue.length;
@@ -554,7 +583,7 @@
       warn.innerHTML = "";
       warn.appendChild(el("span", "", parsed.warnings.join(" ")));
       if ((parsed.warnings || []).some((w) => w.includes("TikTok") || w.includes("红果"))) {
-        const btn = el("button", "link-btn", state.settings.cookies ? "更新 Cookie" : "填写 Cookie");
+        const btn = el("button", "link-btn", hasCookieFor("tiktok") || hasCookieFor("hongguo") || hasCookieFor("generic") ? "更新 Cookie" : "填写 Cookie");
         btn.type = "button";
         btn.addEventListener("click", openSettings);
         warn.appendChild(btn);
@@ -912,8 +941,8 @@
     const selected = state.parsed.items.filter((it) => state.selection.has(it.token) && !it.needs_login);
     if (!selected.length) { toast("请先选择至少一个视频", "error"); return; }
     if (state.mergeMode && selected.length < 2) { toast("合并下载至少需要选择 2 个视频", "error"); return; }
-    if (selected.some((it) => it.source === "TikTokShortDramaClient") && !state.settings.cookies) {
-      toast("TikTok 短剧播放需要登录，请先填写已登录 TikTok 的浏览器 Cookie", "error");
+    if (selected.some((it) => it.source === "TikTokShortDramaClient") && !hasCookieFor("tiktok")) {
+      toast("TikTok 短剧播放需要登录，请先在「解析设置 → TikTok Cookie」填写已登录 TikTok 的浏览器 Cookie", "error");
       openSettings();
       return;
     }
@@ -928,6 +957,10 @@
         page_url: it.page_url,
         duration: it.duration,
         cover: it.cover,
+        // 红果下载阶段要直接用这些字段取播放地址；不传的话任务只会剩一个 page_url。
+        vid: it.vid || "",
+        series_id: it.series_id || "",
+        episode: it.episode,
         lazy: it.lazy,
       })),
     };
@@ -1001,12 +1034,35 @@
       $("#taskStats").appendChild(box);
     });
 
+    const valid = new Set(jobs.map((j) => j.id));
+    state.jobSelection = new Set([...state.jobSelection].filter((id) => valid.has(id)));
+    $("#jobsToolbar").hidden = jobs.length === 0;
+    updateJobSelectionUI();
+
     // Replace only when structure changed meaningfully; otherwise update in place to avoid flicker.
     const sig = jobs.map((j) => `${j.id}:${jobSignature(j)}`).join("|");
     if (state.renderSig.jobs === sig && list.childElementCount === jobs.length) return;
     state.renderSig.jobs = sig;
     list.innerHTML = "";
     jobs.forEach((job) => list.appendChild(buildJobCard(job)));
+  }
+
+  function updateJobSelectionUI() {
+    const total = state.jobs.length;
+    const count = state.jobSelection.size;
+    const all = total > 0 && count === total;
+    const selectAll = $("#jobSelectAll");
+    selectAll.checked = all;
+    selectAll.indeterminate = count > 0 && count < total;
+    $("#jobSelectionSummary").textContent = total === 0 ? "没有任务" : `已选 ${count} / ${total} 项`;
+    $("#clearSelectedJobs").disabled = count === 0;
+    const clearable = state.jobs.some((j) => !["queued", "running", "cancelling"].includes(j.status));
+    $("#clearAllJobs").disabled = !clearable;
+    $$(".job-card", $("#jobsList")).forEach((card) => {
+      const box = $(".job-check input", card);
+      if (box) box.checked = state.jobSelection.has(card.dataset.id);
+      card.classList.toggle("is-picked", state.jobSelection.has(card.dataset.id));
+    });
   }
 
   function buildJobCard(job) {
@@ -1016,6 +1072,20 @@
 
     const main = el("div", "job-main");
     const top = el("div", "job-top");
+    const check = el("label", "job-check");
+    check.title = "选择此任务，用于批量清除";
+    check.addEventListener("click", (event) => event.stopPropagation());
+    const checkBox = document.createElement("input");
+    checkBox.type = "checkbox";
+    checkBox.checked = state.jobSelection.has(job.id);
+    checkBox.setAttribute("aria-label", `选择任务：${job.title}`);
+    checkBox.addEventListener("change", () => {
+      if (checkBox.checked) state.jobSelection.add(job.id);
+      else state.jobSelection.delete(job.id);
+      updateJobSelectionUI();
+    });
+    check.append(checkBox, el("span", "custom-check"));
+    top.appendChild(check);
     const titleWrap = el("div", "job-title-wrap");
     const typeIcon = el("span", `job-type${job.type === "merge" ? " merge" : ""}`);
     typeIcon.innerHTML = job.type === "merge" ? ICONS.layer : ICONS.download;
@@ -1065,8 +1135,32 @@
     // Per-item progress for active / failed / partial jobs
     const showParts = job.status === "running" || job.status === "partial" || (job.status === "failed" && items.some((it) => it.status !== "queued")) || (job.status === "cancelled");
     if (items.length > 1 && showParts) {
-      const parts = el("div", "job-parts");
-      items.forEach((it, idx) => {
+      const expanded = state.jobExpanded.has(job.id);
+      const completedCount = items.filter((it) => it.status === "completed").length;
+      const failedCount = items.filter((it) => it.status === "failed").length;
+      const detail = el("div", expanded ? "job-detail is-open" : "job-detail");
+
+      const toggleDetail = () => {
+        if (state.jobExpanded.has(job.id)) state.jobExpanded.delete(job.id);
+        else state.jobExpanded.add(job.id);
+        state.renderSig.jobs = "";
+        scheduleJobRender();
+      };
+
+      const head = el("button", "job-detail-head");
+      head.type = "button";
+      head.setAttribute("aria-expanded", expanded ? "true" : "false");
+      const chev = el("span", "job-detail-chevron");
+      chev.innerHTML = ICONS.chevron;
+      const label = el("span", "job-detail-label", `集数明细 · 共 ${items.length} 集`);
+      const tail = el("span", "job-detail-tail", `${completedCount} 完成 · ${failedCount} 失败`);
+      head.append(chev, label, tail);
+      head.addEventListener("click", toggleDetail);
+
+      const parts = el("div", expanded ? "job-parts is-scroll" : "job-parts");
+      // 剧集动辄上百集，默认只露前 3 集，其余收进可滚动区域，避免把整页撑爆。
+      const visible = expanded ? items : items.slice(0, 3);
+      visible.forEach((it, idx) => {
         const row = el("div", `job-part is-${it.status}`);
         row.appendChild(el("span", "job-part-dot"));
         row.appendChild(el("span", "job-part-title", `${String(idx + 1).padStart(2, "0")} · ${it.title}`));
@@ -1075,7 +1169,14 @@
         row.title = it.error || it.message || it.title;
         parts.appendChild(row);
       });
-      main.appendChild(parts);
+      if (!expanded && items.length > 3) {
+        const more = el("button", "job-detail-more", `展开其余 ${items.length - 3} 集`);
+        more.type = "button";
+        more.addEventListener("click", toggleDetail);
+        parts.appendChild(more);
+      }
+      detail.append(head, parts);
+      main.appendChild(detail);
     }
     card.appendChild(main);
 
@@ -1153,6 +1254,24 @@
       const data = await api(`/api/jobs/${jobId}/cancel`, { method: "POST" });
       if (data.job) upsertJob(data.job, true);
       toast("已请求取消任务");
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function clearJobs(all) {
+    const ids = all ? null : [...state.jobSelection];
+    if (!all && ids.length === 0) return;
+    const target = all ? "全部已结束任务" : `选中的 ${ids.length} 个任务`;
+    if (!window.confirm(`确定清除${target}吗？\n只清除任务记录，已下载的视频仍保留在视频库。进行中的任务不会被清除。`)) return;
+    try {
+      const data = await api("/api/jobs", { method: "DELETE", body: all ? { all: true } : { ids } });
+      const hidden = Number(data.hidden) || 0;
+      const skipped = Number(data.skipped) || 0;
+      state.jobSelection.clear();
+      state.renderSig.jobs = "";
+      await loadJobs();
+      if (hidden) toast(`已清除 ${hidden} 个任务`, "success");
+      else if (!skipped) toast("没有可清除的任务");
+      if (skipped) toast(`${skipped} 个任务仍在进行中，请先取消后再清除`, "error");
     } catch (err) { toast(err.message, "error"); }
   }
 
@@ -1489,13 +1608,23 @@
     $("#settingsOverlay").addEventListener("click", closeSettings);
     $("#saveOptions").addEventListener("click", saveSettings);
     $("#resetOptions").addEventListener("click", () => {
-      state.settings = { source: "", cookies: "", proxy: "" };
+      state.settings = { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "" };
       persistSettings();
       $("#optSource").value = "";
       $("#optCookies").value = "";
+      $("#optCookiesTiktok").value = "";
+      $("#optCookiesHongguo").value = "";
       $("#optProxy").value = "";
       toast("已恢复默认设置");
     });
+
+    $("#jobSelectAll").addEventListener("change", (event) => {
+      if (event.target.checked) state.jobs.forEach((j) => state.jobSelection.add(j.id));
+      else state.jobSelection.clear();
+      updateJobSelectionUI();
+    });
+    $("#clearSelectedJobs").addEventListener("click", () => clearJobs(false));
+    $("#clearAllJobs").addEventListener("click", () => clearJobs(true));
 
     $("#libSelectAll").addEventListener("change", (event) => {
       if (event.target.checked) state.files.forEach((f) => state.libSelection.add(f.id));

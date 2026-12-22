@@ -60,6 +60,27 @@ def media_url(vid: str) -> str:
     return MEDIA_URL_TEMPLATE.format(vid=vid)
 
 
+def extract_vid(text: str) -> str:
+    """Public helper: pull a Hongguo media id out of a URL or page id."""
+    return _extract_vid(text)
+
+
+def series_id_from_url(url: str) -> str:
+    match = match_url(str(url or ""))
+    return match["series_id"] if match else ""
+
+
+def cookie_for(options) -> str:
+    """Hongguo only accepts its own login cookie; fall back to the generic slot."""
+    if options is None:
+        return ""
+    return str(
+        getattr(options, "hongguo_cookies", "")
+        or getattr(options, "cookies", "")
+        or ""
+    ).strip()
+
+
 def resolve_media_url(vid: str, series_id: str = "", options=None) -> str:
     """Ask the web player's play-info API for the signed CDN URL of one episode.
 
@@ -81,7 +102,7 @@ def resolve_media_url(vid: str, series_id: str = "", options=None) -> str:
         "Content-Type": "application/json",
         "Referer": referer,
     }
-    cookies = getattr(options, "cookies", "") if options is not None else ""
+    cookies = cookie_for(options)
     if cookies:
         headers["Cookie"] = cookies
     proxy = getattr(options, "proxy", "") if options is not None else ""
@@ -128,7 +149,7 @@ def _headers(options) -> dict[str, str]:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
     }
-    cookies = getattr(options, "cookies", "")
+    cookies = cookie_for(options)
     if cookies:
         headers["Cookie"] = cookies
     return headers

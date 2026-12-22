@@ -92,29 +92,58 @@ class EngineOptions:
     cookies: str = ""
     proxy: str = ""
     common_only: bool = False
+    # 每个平台的登录 Cookie 互不通用：TikTok 的 Cookie 对红果无效，反之亦然。
+    # 分开存，避免用户在一格 Cookie 里来回替换、结果下错平台。
+    tiktok_cookies: str = ""
+    hongguo_cookies: str = ""
+
+    @property
+    def cookie_tiktok(self) -> str:
+        return self.tiktok_cookies or self.cookies
+
+    @property
+    def cookie_hongguo(self) -> str:
+        return self.hongguo_cookies or self.cookies
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any] | None) -> "EngineOptions":
         raw = raw or {}
         source = str(raw.get("source") or "").strip()
         cookies = str(raw.get("cookies") or "").strip()
+        tiktok_cookies = str(raw.get("cookies_tiktok") or "").strip()
+        hongguo_cookies = str(raw.get("cookies_hongguo") or "").strip()
         proxy = str(raw.get("proxy") or "").strip()
         common_only = bool(raw.get("common_only", False))
         if len(source) > 80 or (source and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", source)):
             raise EngineError("解析源名称不合法。", 400, "bad_request")
-        if len(cookies) > config.MAX_COOKIES_LENGTH:
+        if max(len(cookies), len(tiktok_cookies), len(hongguo_cookies)) > config.MAX_COOKIES_LENGTH:
             raise EngineError("Cookie 内容过长。", 400, "bad_request")
         if proxy:
             parsed = urlparse(proxy)
             if parsed.scheme not in ("http", "https") or not parsed.hostname or len(proxy) > 500:
                 raise EngineError("代理地址仅支持 http:// 或 https:// 开头，例如 http://127.0.0.1:7890。", 400, "bad_request")
-        return cls(source=source, cookies=cookies, proxy=proxy, common_only=common_only)
+        return cls(
+            source=source,
+            cookies=cookies,
+            proxy=proxy,
+            common_only=common_only,
+            tiktok_cookies=tiktok_cookies,
+            hongguo_cookies=hongguo_cookies,
+        )
 
     def fingerprint(self) -> str:
         import hashlib
 
         raw = json.dumps(
-            [self.source, self.cookies, self.proxy, self.common_only], ensure_ascii=False
+            [
+                self.source,
+                self.cookies,
+                self.tiktok_cookies,
+                self.hongguo_cookies,
+                self.proxy,
+                self.common_only,
+            ],
+            ensure_ascii=False,
         ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -703,8 +732,8 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
     if catalog.get("missing"):
         shown = "、".join(str(n) for n in catalog["missing"][:12])
         warnings.append(f"目录中缺少第 {shown} 集，可能尚未上线或地区不可见。")
-    if not options.cookies:
-        warnings.append("整剧目录已展开。TikTok 短剧播放需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    if not options.cookie_tiktok:
+        warnings.append("整剧目录已展开。TikTok 短剧播放需要登录：下载前请在「解析设置 → TikTok Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
     else:
         warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取每集播放地址；如提示登录失效，请重新复制 Cookie。")
     if len(input_urls) > 1:
@@ -720,7 +749,7 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
         "items": items,
         "related_collection": None,
         "truncated": bool(catalog.get("truncated")),
-        "requires_login": not bool(options.cookies),
+        "requires_login": not bool(options.cookie_tiktok),
         "total_episodes": len(items),
         "drama_id": catalog["drama_id"],
         "warnings": warnings,
@@ -766,10 +795,19 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
     playable = catalog["playable"]
     warnings: list[str] = []
     if playable < total:
-        warnings.append(
-            f"红果网页版仅前 {playable} 集可免登录播放，其余 {total - playable} 集需要登录红果账号；"
-            f"整部剧共 {total} 集已全部列出，标有需登录的集数在下载时会提示先登录。"
-        )
+        if options.cookie_hongguo:
+            warnings.append(
+                f"已填写红果 Cookie，但这次仍只拿到 {playable}/{total} 集的分集 ID："
+                "这份 Cookie 可能不是 hongguoduanju.com 的登录 Cookie（例如填成了 TikTok 的），"
+                "或登录状态已失效。请重新复制红果站的完整 Cookie，填到「解析设置 → 红果 Cookie」后再解析。"
+            )
+        else:
+            warnings.append(
+                f"红果网页版仅前 {playable} 集可免登录播放，其余 {total - playable} 集需要红果账号登录；"
+                f"整部剧共 {total} 集已全部列出，下载前请先在「解析设置 → 红果 Cookie」填写登录 Cookie。"
+            )
+    elif options.cookie_hongguo:
+        warnings.append(f"已使用红果 Cookie，{total} 集全部可下载。")
     if catalog.get("description"):
         # Keep the description out of the item list; it is only useful as context.
         pass
@@ -827,8 +865,8 @@ def _parse_tiktok_video(url: str, kind: dict[str, str], options: EngineOptions, 
     user = str(kind.get("user") or "")
     page_url = f"https://www.tiktok.com/{'@' + user + '/' if user else ''}video/{video_id}?item_id={video_id}"
     warnings = []
-    if not options.cookies:
-        warnings.append("TikTok 视频下载通常需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    if not options.cookie_tiktok:
+        warnings.append("TikTok 视频下载通常需要登录：下载前请在「解析设置 → TikTok Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
     else:
         warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取播放地址；如提示登录失效，请重新复制 Cookie。")
     warnings.append("标题与封面会在下载时读取，这里先显示占位名称。")
@@ -857,7 +895,7 @@ def _parse_tiktok_video(url: str, kind: dict[str, str], options: EngineOptions, 
         ],
         "related_collection": None,
         "truncated": False,
-        "requires_login": not bool(options.cookies),
+        "requires_login": not bool(options.cookie_tiktok),
         "warnings": warnings,
     }
 
@@ -893,8 +931,8 @@ def _parse_tiktok_profile(url: str, kind: dict[str, str], options: EngineOptions
     warnings: list[str] = []
     if listing.get("truncated"):
         warnings.append(f"主页视频较多，当前只展开前 {len(items)} 条。")
-    if not options.cookies:
-        warnings.append("视频列表已展开。TikTok 播放地址通常需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    if not options.cookie_tiktok:
+        warnings.append("视频列表已展开。TikTok 播放地址通常需要登录：下载前请在「解析设置 → TikTok Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
     else:
         warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取每条视频的播放地址。")
     return {
@@ -908,7 +946,7 @@ def _parse_tiktok_profile(url: str, kind: dict[str, str], options: EngineOptions
         "items": items,
         "related_collection": None,
         "truncated": bool(listing.get("truncated")),
-        "requires_login": not bool(options.cookies),
+        "requires_login": not bool(options.cookie_tiktok),
         "profile_username": username,
         "warnings": warnings,
     }
@@ -1050,7 +1088,12 @@ def resolve_lazy_info(item: dict[str, Any], options: EngineOptions, work_dir: Pa
         pass
     elif item.get("source"):
         options = EngineOptions(
-            source=item["source"], cookies=options.cookies, proxy=options.proxy, common_only=False
+            source=item["source"],
+            cookies=options.cookies,
+            tiktok_cookies=options.tiktok_cookies,
+            hongguo_cookies=options.hongguo_cookies,
+            proxy=options.proxy,
+            common_only=False,
         )
     parser = _make_parser(options)
     try:
@@ -1148,10 +1191,10 @@ class LazyResolver:
         info.tiktok_episode = item.get("episode")
         return info
 
-    def _lookup_hongguo_vid(self, item: dict[str, Any]) -> str:
-        """Re-fetch the Hongguo catalog with the configured cookie and look up one episode."""
-        series_id = str(item.get("series_id") or "").strip()
-        if not series_id or not self.options.cookies:
+    def _lookup_hongguo_vid(self, item: dict[str, Any], series_id: str = "") -> str:
+        """Re-fetch the Hongguo catalog with the Hongguo cookie and look up one episode."""
+        series_id = series_id or str(item.get("series_id") or "").strip()
+        if not series_id or not self.options.cookie_hongguo:
             return ""
         try:
             episode = int(item.get("episode") or 0)
@@ -1172,24 +1215,31 @@ class LazyResolver:
         return ""
 
     def _resolve_hongguo(self, item: dict[str, Any], work_dir: Path) -> Any:
-        vid = str(item.get("vid") or "").strip()
+        page_url = str(item.get("page_url") or "")
+        series_id = str(item.get("series_id") or "").strip() or hongguo.series_id_from_url(page_url)
+        # The job payload may only carry page_url; the媒体 id is always derivable from it,
+        # so parse it back instead of failing when vid/episode columns are absent.
+        vid = str(item.get("vid") or "").strip() or hongguo.extract_vid(page_url)
         if not vid:
-            vid = self._lookup_hongguo_vid(item)
+            vid = self._lookup_hongguo_vid(item, series_id)
         if not vid:
+            has_cookie = bool(self.options.cookie_hongguo)
             raise EngineError(
                 "这一集拿不到分集媒体 ID：红果网页版对未登录访客只在页面里公开前几集的分集 ID，"
-                "其余集数要登录后才能取得播放地址。请在浏览器登录 hongguoduanju.com，把完整 Cookie 填到"
-                "「解析设置 → Cookie」后重新解析该链接；仍失败说明该页面没有向当前账号公开这一集，"
-                "可以改选已解锁的集数。",
+                "其余集数要登录后才拿得到。请在浏览器登录 hongguoduanju.com，把红果站的完整 Cookie 填到"
+                "「解析设置 → 红果 Cookie」后重新解析该链接。"
+                + ("当前下载任务里的红果 Cookie 没有换来更多集数，可能复制时漏了 sessionid 或登录已失效。"
+                   if has_cookie else ""),
                 422,
                 "hongguo_login_required",
             )
         download_url = (
-            hongguo.resolve_media_url(vid, str(item.get("series_id") or ""), self.options)
+            hongguo.resolve_media_url(vid, series_id, self.options)
             or hongguo.media_url(vid)
         )
         VideoInfo = _modules().VideoInfo
-        page_url = str(item.get("page_url") or "") or f"https://hongguoduanju.com/player/{item.get('series_id') or ''}/{vid}"
+        if not page_url:
+            page_url = f"https://hongguoduanju.com/player/{series_id}/{vid}"
         headers = {"User-Agent": USER_AGENT, "Referer": page_url}
         info = VideoInfo(
             source="WebMediaGrabber",

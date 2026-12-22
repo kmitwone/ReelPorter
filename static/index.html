@@ -188,6 +188,13 @@
           <div><span class="eyebrow"><span class="eyebrow-line"></span>ACTIVITY</span><h1 id="tasksTitle">下载任务</h1><p>实时查看解析、下载与合并进度。任务完成后可直接下载文件或打包整个任务。</p></div>
           <div class="view-stats" id="taskStats"></div>
         </div>
+        <div class="jobs-toolbar" id="jobsToolbar" hidden>
+          <label class="check-all"><input type="checkbox" id="jobSelectAll"><span class="custom-check"></span><span>全选</span></label>
+          <span class="select-summary" id="jobSelectionSummary">已选 0 项</span>
+          <div class="toolbar-spacer"></div>
+          <button class="btn ghost small danger-text" id="clearSelectedJobs" type="button" disabled>清除选中</button>
+          <button class="btn ghost small danger-text" id="clearAllJobs" type="button">清除全部</button>
+        </div>
         <div class="jobs-list" id="jobsList"></div>
         <div class="empty-state" id="jobsEmpty" hidden>
           <div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v10m0 0 4-4m-4 4-4-4M5 20h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
@@ -237,9 +244,19 @@
         <small>指定后只使用该解析器；单个任务会记住创建时的设置。</small>
       </div>
       <div class="field">
-        <label for="optCookies">Cookie <span class="optional">可选 · 按平台填写</span></label>
-        <textarea id="optCookies" rows="4" spellcheck="false" placeholder="从浏览器复制的 Cookie 字符串，例如 SESSDATA=…; bili_jct=…，或 www.tiktok.com、hongguoduanju.com 的 Cookie"></textarea>
-        <small>仅用于访问你有权查看的内容，保存在本机数据库，不会上传到别处。需要登录才能解析或播放的平台才要填写，例如 TikTok 短剧（www.tiktok.com）和红果短剧（hongguoduanju.com）：先在浏览器登录对应平台，按 F12 → Network → 刷新该站点的任一请求 → 复制请求头里的完整 Cookie 粘贴到这里。这个输入框是通用的，填哪个平台的 Cookie 就用于哪个平台；切换平台时请替换为对应平台的 Cookie。普通 B 站视频通常不需要填写。</small>
+        <label for="optCookies">通用 Cookie <span class="optional">可选</span></label>
+        <textarea id="optCookies" rows="2" spellcheck="false" placeholder="没有单独填写平台 Cookie 时，会回退到这里，例如 SESSDATA=…; bili_jct=…"></textarea>
+        <small>只在没填平台专用 Cookie 时使用；TikTok、红果请分别填到下面的专用框。保存在本机数据库，不会上传到别处。</small>
+      </div>
+      <div class="field">
+        <label for="optCookiesTiktok">TikTok Cookie <span class="optional">可选</span></label>
+        <textarea id="optCookiesTiktok" rows="3" spellcheck="false" placeholder="在 www.tiktok.com 登录后，从浏览器请求头复制的 Cookie"></textarea>
+        <small>用于 TikTok 短剧。先在浏览器登录 www.tiktok.com，按 F12 → Network → 刷新任一请求 → 复制请求头里的完整 Cookie。TikTok 的 Cookie 对红果无效，反之亦然。</small>
+      </div>
+      <div class="field">
+        <label for="optCookiesHongguo">红果 Cookie <span class="optional">可选</span></label>
+        <textarea id="optCookiesHongguo" rows="3" spellcheck="false" placeholder="在 hongguoduanju.com 登录后复制的完整 Cookie（需包含 sessionid / passport 系列）"></textarea>
+        <small>用于红果短剧（hongguoduanju.com）。必须在该站登录后复制，Cookie 里通常含 sessionid、passport_auth_status_ss 等；填 TikTok 的 Cookie 无法解锁。保存后请重新解析链接。</small>
       </div>
       <div class="field">
         <label for="optProxy">网络代理 <span class="optional">可选</span></label>
