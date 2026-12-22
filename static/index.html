@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReelPorter · 影视搬运台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='17' fill='%231b4039'/%3E%3Cpath d='M25 17v30l24-15z' fill='%23f5ecdc'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23e9884a'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="#top" aria-label="ReelPorter 首页">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M11 7.5v17l14-8.5z" fill="currentColor"/></svg></span>
+        <span class="brand-copy"><strong>ReelPorter</strong><small>影视搬运台 · 本地</small></span>
+      </a>
+
+      <nav class="nav-list" role="tablist" aria-label="工作区">
+        <button class="nav-btn is-active" data-view="download" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>获取视频</span><b class="nav-count" id="navItemCount" hidden>0</b>
+        </button>
+        <button class="nav-btn" data-view="tasks" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7h12M6 12h12M6 17h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="18" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span>下载任务</span><b class="nav-count" id="navTaskCount" hidden>0</b>
+        </button>
+        <button class="nav-btn" data-view="library" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4.5v15M13 9h3M13 12.5h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span>视频库</span><b class="nav-count" id="navFileCount" hidden>0</b>
+        </button>
+      </nav>
+
+      <div class="side-foot">
+        <div class="engine-chip" id="engineChip">
+          <span class="status-dot"></span>
+          <div><strong id="engineLabel">正在连接引擎</strong><small id="engineVersion">videodl</small></div>
+        </div>
+        <button class="text-btn" id="openSettings" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 17h14M9 4v6M15 14v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="7" r="2" fill="var(--bg-panel)"/><circle cx="15" cy="17" r="2" fill="var(--bg-panel)"/></svg>
+          解析设置
+        </button>
+        <p class="side-note">仅下载你有权保存的内容。</p>
+      </div>
+    </aside>
+
+    <main class="main" id="top">
+      <header class="topbar">
+        <div class="crumbs"><span>工作台</span><i>/</i><strong id="crumbText">获取视频</strong></div>
+        <div class="top-actions">
+          <span class="local-pill"><span class="status-dot"></span>本地服务</span>
+          <button class="icon-btn" id="refreshAll" type="button" title="刷新任务与视频库" aria-label="刷新任务与视频库">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8a7.5 7.5 0 1 0 .4 7M19 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- ============ VIEW: DOWNLOAD ============ -->
+      <section class="view is-active" id="view-download" aria-labelledby="heroTitle">
+        <div class="hero">
+          <div class="hero-copy">
+            <span class="eyebrow"><span class="eyebrow-line"></span>VIDEO COLLECTOR</span>
+            <h1 id="heroTitle">把想留住的视频，<br><em>好好收下来。</em></h1>
+            <p class="hero-desc">粘贴视频或合集链接，一键解析。挑选想要的片段，单独保存、批量下载，或者把整个合集接成一部完整的视频。</p>
+            <div class="hero-points">
+              <span><i>01</i> 支持 70+ 视频平台</span>
+              <span><i>02</i> 批量选择与合集合并</span>
+              <span><i>03</i> 文件保存在你的电脑</span>
+            </div>
+          </div>
+          <div class="hero-art" aria-hidden="true">
+            <div class="film-card back"></div>
+            <div class="film-card mid"></div>
+            <div class="film-card front">
+              <div class="film-holes"></div>
+              <div class="film-screen">
+                <span class="screen-badge">LOCAL PREVIEW</span>
+                <svg class="play-big" viewBox="0 0 84 84"><circle cx="42" cy="42" r="40" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 5"/><path d="M35 26.5v31l27-15.5z" fill="currentColor"/></svg>
+                <span class="screen-caption">SERIES · 01</span>
+              </div>
+            </div>
+            <div class="stamp"><span>收</span></div>
+            <div class="art-dot d1"></div><div class="art-dot d2"></div>
+          </div>
+        </div>
+
+        <!-- URL input card -->
+        <div class="paste-card" id="pasteCard">
+          <div class="paste-head">
+            <label for="urlInput"><span class="step-no">1</span>粘贴视频或合集链接</label>
+            <button class="link-btn" id="pasteClipboard" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="12" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 5.2V4.5a1.5 1.5 0 0 1 1.5-1.5h2a1.5 1.5 0 0 1 1.5 1.5v.7M9 11h6M9 15h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+              从剪贴板粘贴
+            </button>
+          </div>
+          <div class="paste-body">
+            <textarea id="urlInput" rows="3" spellcheck="false" placeholder="在这里粘贴链接，例如 https://www.bilibili.com/video/BV…&#10;支持一次粘贴多条链接，每行一条；合集页面会自动展开全部选集。" aria-label="视频或合集链接"></textarea>
+            <div class="paste-bar">
+              <div class="paste-hint" id="pasteHint">
+                <span class="kbd">Ctrl</span><span class="plus">+</span><span class="kbd">Enter</span><span>快速解析</span>
+                <span class="dot-sep"></span><span id="queueCounter">尚未添加链接</span>
+              </div>
+              <button class="btn primary" id="parseBtn" type="button">
+                <span>解析链接</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m-5-5 5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="url-queue" id="urlQueue" hidden></div>
+        </div>
+
+        <div class="parse-error" id="parseError" role="alert" hidden></div>
+
+        <!-- Parsed result -->
+        <section class="result-area" id="resultArea" hidden>
+          <div class="result-head">
+            <div class="result-title-wrap">
+              <div class="result-cover" id="resultCover"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7.5v9l8-4.5z" fill="currentColor"/></svg></div>
+              <div class="result-meta">
+                <div class="result-kicker"><span class="platform-tag" id="resultPlatform">哔哩哔哩</span><span class="source-name" id="resultSource">BilibiliVideoClient</span></div>
+                <h2 id="resultTitle">视频标题</h2>
+                <p id="resultSummary">已解析 1 个视频</p>
+              </div>
+            </div>
+            <button class="btn ghost small" id="clearResult" type="button">清除结果</button>
+          </div>
+
+          <div class="result-warning" id="resultWarning" hidden></div>
+
+          <div class="collection-callout" id="collectionCallout" hidden>
+            <div>
+              <strong id="collectionCalloutTitle">这个视频属于一个合集</strong>
+              <p id="collectionCalloutText"></p>
+            </div>
+            <button class="btn secondary small" id="loadCollectionBtn" type="button">展开整个合集</button>
+          </div>
+
+          <div class="toolbar" id="resultToolbar">
+            <label class="check-all"><input type="checkbox" id="selectAll" checked><span class="custom-check"></span><span id="selectAllLabel">全选</span></label>
+            <span class="select-summary" id="selectionSummary">已选 1 项</span>
+            <div class="toolbar-actions" id="groupActions" hidden>
+              <button class="btn ghost small" id="expandAllGroups" type="button" title="展开全部剧集分组">展开全部</button>
+              <button class="btn ghost small" id="collapseAllGroups" type="button" title="折叠全部剧集分组">折叠全部</button>
+            </div>
+            <div class="toolbar-spacer"></div>
+            <div class="segmented" id="mergeSwitch" role="group" aria-label="合并模式">
+              <button type="button" class="is-active" data-merge="off">单独下载</button>
+              <button type="button" data-merge="on" title="按选集顺序首尾拼接为一个 MP4 文件">合并为一部</button>
+            </div>
+          </div>
+
+          <div class="selection-bar" id="mergeBar" hidden>
+            <div class="merge-bar-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m0 0L9.5 4.5M12 7 9.5 9.5M4 17h8m0 0-2.5-2.5M12 17l-2.5 2.5M15 7c3 0 4 2 4 5s-1 5-4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+            <div><strong>合并为一部视频</strong><p id="mergeBarText">将按所选顺序首尾拼接，输出 1 个 MP4 文件。格式一致时无损拼接，不一致时自动重编码统一画面。</p></div>
+          </div>
+
+          <div class="video-grid" id="videoGrid"></div>
+          <div class="group-list" id="groupList" hidden></div>
+
+          <div class="action-bar" id="actionBar">
+            <div class="action-info">
+              <span class="action-count" id="actionCount">已选 1 个片段</span>
+              <span class="action-note" id="actionNote">将分别保存为独立文件</span>
+            </div>
+            <div class="action-buttons">
+              <button class="btn ghost" id="clearSelection" type="button">取消选择</button>
+              <button class="btn primary large" id="submitBtn" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span id="submitLabel">下载所选 · 1 项</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Empty tips -->
+        <section class="tips-strip" id="tipsStrip">
+          <div class="tips-head"><span class="eyebrow"><span class="eyebrow-line"></span>HOW IT WORKS</span><h3>三种常见用法</h3></div>
+          <div class="tips-grid">
+            <article class="tip-card"><span class="tip-num">01</span><h4>单条保存</h4><p>粘贴视频链接 → 解析 → 直接下载，原画保存到视频库。</p></article>
+            <article class="tip-card"><span class="tip-num">02</span><h4>批量收集</h4><p>一次粘贴多条链接，或展开合集全选，分别下载为独立文件。</p></article>
+            <article class="tip-card"><span class="tip-num">03</span><h4>合集合并</h4><p>切到「合并为一部」，按选集顺序拼成一个视频，自动处理参数差异。</p></article>
+          </div>
+        </section>
+      </section>
+
+      <!-- ============ VIEW: TASKS ============ -->
+      <section class="view" id="view-tasks" aria-labelledby="tasksTitle">
+        <div class="view-head">
+          <div><span class="eyebrow"><span class="eyebrow-line"></span>ACTIVITY</span><h1 id="tasksTitle">下载任务</h1><p>实时查看解析、下载与合并进度。任务完成后可直接下载文件或打包整个任务。</p></div>
+          <div class="view-stats" id="taskStats"></div>
+        </div>
+        <div class="jobs-list" id="jobsList"></div>
+        <div class="empty-state" id="jobsEmpty" hidden>
+          <div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v10m0 0 4-4m-4 4-4-4M5 20h14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+          <h3>还没有下载任务</h3><p>去「获取视频」粘贴一个链接，解析后就能开始下载。</p>
+          <button class="btn primary" type="button" data-go="download">去获取视频</button>
+        </div>
+      </section>
+
+      <!-- ============ VIEW: LIBRARY ============ -->
+      <section class="view" id="view-library" aria-labelledby="libraryTitle">
+        <div class="view-head">
+          <div><span class="eyebrow"><span class="eyebrow-line"></span>LOCAL LIBRARY</span><h1 id="libraryTitle">视频库</h1><p>所有下载和合并完成的文件都保存在本机。点击文件即可播放或保存到电脑。</p></div>
+          <div class="view-stats" id="libraryStats"></div>
+        </div>
+        <div class="library-toolbar" id="libraryToolbar" hidden>
+          <label class="check-all"><input type="checkbox" id="libSelectAll"><span class="custom-check"></span><span>全选</span></label>
+          <span class="select-summary" id="libSelectionSummary">已选 0 项</span>
+          <div class="toolbar-spacer"></div>
+          <button class="btn secondary small" id="libDownloadZip" type="button" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14 8.5 10.5M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            打包下载所选
+          </button>
+          <button class="btn ghost small danger-text" id="libDeleteSelected" type="button" disabled>删除所选</button>
+        </div>
+        <div class="library-grid" id="libraryGrid"></div>
+        <div class="empty-state" id="libraryEmpty" hidden>
+          <div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 4.5v15M13 9h3M13 12.5h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div>
+          <h3>视频库还是空的</h3><p>完成第一个下载任务后，文件会出现在这里。</p>
+          <button class="btn primary" type="button" data-go="download">去获取视频</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings drawer -->
+  <div class="overlay" id="settingsOverlay" hidden></div>
+  <aside class="drawer" id="settingsDrawer" aria-labelledby="settingsTitle" aria-hidden="true">
+    <div class="drawer-head">
+      <div><span class="eyebrow"><span class="eyebrow-line"></span>ENGINE OPTIONS</span><h2 id="settingsTitle">解析设置</h2></div>
+      <button class="icon-btn" id="closeSettings" type="button" aria-label="关闭设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg></button>
+    </div>
+    <div class="drawer-body">
+      <p class="drawer-lead">默认使用 videodl 自动匹配解析器。遇到需要登录或自动解析不稳定的平台时，可以在这里指定来源。</p>
+      <div class="field">
+        <label for="optSource">解析来源</label>
+        <select id="optSource"><option value="">自动匹配（平台专用 → 通用解析）</option></select>
+        <small>指定后只使用该解析器；单个任务会记住创建时的设置。</small>
+      </div>
+      <div class="field">
+        <label for="optCookies">Cookie <span class="optional">可选</span></label>
+        <textarea id="optCookies" rows="4" spellcheck="false" placeholder="从浏览器复制的 Cookie 字符串，例如 SESSDATA=…; bili_jct=…"></textarea>
+        <small>仅用于访问你有权查看的内容，保存在本机数据库，不会上传到别处。TikTok 短剧下载必须填写：先在浏览器登录 TikTok，再按 F12 → Network → 任一 www.tiktok.com 请求 → 复制请求头里的完整 Cookie。</small>
+      </div>
+      <div class="field">
+        <label for="optProxy">网络代理 <span class="optional">可选</span></label>
+        <input id="optProxy" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890">
+        <small>支持 HTTP / HTTPS 代理，留空表示直连。</small>
+      </div>
+      <div class="drawer-divider"></div>
+      <h3 class="drawer-sub">运行环境</h3>
+      <ul class="env-list" id="envList"></ul>
+      <p class="drawer-foot">引擎版本与依赖来自 CharlesPikachu/videodl。FFmpeg 用于合并视频与处理流媒体；N_m3u8DL-RE、aria2c、mp4decrypt 为可选增强工具。</p>
+    </div>
+    <div class="drawer-footer">
+      <button class="btn ghost" id="resetOptions" type="button">恢复默认</button>
+      <button class="btn primary" id="saveOptions" type="button">保存设置</button>
+    </div>
+  </aside>
+
+  <!-- Video preview -->
+  <div class="modal" id="playerModal" hidden role="dialog" aria-modal="true" aria-labelledby="playerTitle">
+    <div class="modal-backdrop" data-close-player></div>
+    <div class="player-panel">
+      <div class="player-head">
+        <div><h3 id="playerTitle">视频预览</h3><p id="playerMeta"></p></div>
+        <div class="player-head-actions">
+          <a class="btn secondary small" id="playerDownload" href="#">保存到电脑</a>
+          <button class="icon-btn" type="button" data-close-player aria-label="关闭预览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg></button>
+        </div>
+      </div>
+      <div class="player-screen"><video id="playerVideo" controls playsinline preload="metadata"></video></div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <template id="tplVideoCard">
+    <article class="video-card is-selected">
+      <label class="card-check" title="选择此视频"><input type="checkbox" checked><span class="custom-check"></span></label>
+      <div class="card-thumb">
+        <span class="thumb-fallback"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7.5v9l8-4.5z" fill="currentColor"/></svg></span>
+        <span class="thumb-index"></span>
+        <span class="thumb-duration"></span>
+      </div>
+      <div class="card-body">
+        <h4 class="card-title"></h4>
+        <p class="card-sub"></p>
+      </div>
+    </article>
+  </template>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

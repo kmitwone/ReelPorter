@@ -1,0 +1,272 @@
+"""Flask application: JSON API, static control panel, and file downloads."""
+from __future__ import annotations
+
+import logging
+import os
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+from flask import Flask, after_this_request, jsonify, request, send_file, send_from_directory
+
+from . import __version__, config, db, engine
+from .jobs import JobManager
+
+logger = logging.getLogger("reelporter.server")
+
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise engine.EngineError("请求格式不正确，需要 JSON。", 400, "bad_request")
+    return data
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _build_archive(file_records: list[dict], prefix: str) -> Path:
+    if not file_records:
+        raise engine.EngineError("没有可打包的文件。", 404, "not_found")
+    config.ensure_directories()
+    archive_path = config.TMP_DIR / f"archive-{uuid.uuid4().hex[:12]}.zip"
+    used: set[str] = set()
+    added = 0
+    try:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for record in file_records:
+                path = Path(record["path"])
+                if not path.exists() or not path.is_file() or not _is_within(path, config.DOWNLOAD_DIR):
+                    continue
+                arcname = record["name"]
+                if arcname in used:
+                    stem, suffix = os.path.splitext(arcname)
+                    counter = 2
+                    while f"{stem} ({counter}){suffix}" in used:
+                        counter += 1
+                    arcname = f"{stem} ({counter}){suffix}"
+                used.add(arcname)
+                zf.write(path, arcname=arcname)
+                added += 1
+        if added == 0:
+            archive_path.unlink(missing_ok=True)
+            raise engine.EngineError("文件已不在磁盘上，无法打包。", 404, "file_missing")
+        return archive_path
+    except engine.EngineError:
+        raise
+    except Exception as exc:
+        archive_path.unlink(missing_ok=True)
+        raise engine.EngineError(f"打包失败：{exc}", 500, "archive_failed") from exc
+
+
+def _send_archive(archive_path: Path, download_name: str):
+    @after_this_request
+    def _cleanup(response):
+        try:
+            archive_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return response
+
+    return send_file(
+        archive_path,
+        as_attachment=True,
+        download_name=download_name,
+        mimetype="application/zip",
+        conditional=True,
+        max_age=0,
+    )
+
+
+def create_app(manager: JobManager | None = None) -> Flask:
+    config.ensure_directories()
+    db.init_db()
+    app = Flask(__name__, static_folder=str(config.STATIC_DIR), static_url_path="/static")
+    app.config["JSON_AS_ASCII"] = False
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+    job_manager = manager or JobManager()
+    job_manager.start()
+    app.extensions["job_manager"] = job_manager
+
+    @app.after_request
+    def _headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        if request.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        if request.path == "/" or request.path.startswith("/static/"):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: http: https:; media-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'self'",
+            )
+        return response
+
+    @app.errorhandler(engine.EngineError)
+    def _engine_error(exc: engine.EngineError):
+        return jsonify({"ok": False, "error": exc.message, "code": exc.code}), exc.status
+
+    @app.errorhandler(404)
+    def _not_found(_exc):
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "接口不存在。", "code": "not_found"}), 404
+        return send_from_directory(config.STATIC_DIR, "index.html")
+
+    @app.errorhandler(413)
+    def _too_large(_exc):
+        return jsonify({"ok": False, "error": "请求内容过大。", "code": "too_large"}), 413
+
+    @app.errorhandler(Exception)
+    def _unexpected(exc: Exception):
+        logger.exception("Unhandled server error")
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "服务内部错误，请查看终端日志。", "code": "internal_error"}), 500
+        raise exc
+
+    @app.get("/")
+    def index():
+        return send_from_directory(config.STATIC_DIR, "index.html")
+
+    @app.get("/api/health")
+    def health():
+        return jsonify(
+            {
+                "ok": True,
+                "name": "ReelPorter",
+                "version": __version__,
+                "engine": engine.engine_health(),
+                "stats": db.stats(),
+                "limits": {"max_items": config.MAX_ITEMS_PER_JOB, "max_collection_items": config.MAX_COLLECTION_ITEMS},
+                "data_dir": str(config.DATA_DIR),
+            }
+        )
+
+    @app.post("/api/parse")
+    def parse():
+        body = _json_body()
+        text = body.get("url") or body.get("text") or ""
+        if not isinstance(text, str):
+            raise engine.EngineError("链接内容格式不正确。", 400, "bad_request")
+        options = body.get("options") if isinstance(body.get("options"), dict) else {}
+        result = engine.parse_url(text, options)
+        return jsonify({"ok": True, **result})
+
+    @app.post("/api/jobs")
+    def create_job():
+        body = _json_body()
+        items = body.get("items")
+        mode = body.get("mode") or "download"
+        options = body.get("options") if isinstance(body.get("options"), dict) else {}
+        title = str(body.get("title") or "").strip()
+        job = job_manager.submit(items, mode, options, title)
+        return jsonify({"ok": True, "job": job}), 201
+
+    @app.get("/api/jobs")
+    def jobs():
+        try:
+            limit = int(request.args.get("limit", "30"))
+        except ValueError:
+            limit = 30
+        return jsonify({"ok": True, "jobs": db.list_jobs(limit)})
+
+    @app.get("/api/jobs/<job_id>")
+    def get_job(job_id: str):
+        job = db.get_job(job_id)
+        if not job:
+            raise engine.EngineError("任务不存在。", 404, "not_found")
+        return jsonify({"ok": True, "job": job})
+
+    @app.post("/api/jobs/<job_id>/cancel")
+    def cancel_job(job_id: str):
+        job = job_manager.cancel(job_id)
+        return jsonify({"ok": True, "job": job})
+
+    @app.get("/api/jobs/<job_id>/archive")
+    def archive_job(job_id: str):
+        job = db.get_job(job_id)
+        if not job:
+            raise engine.EngineError("任务不存在。", 404, "not_found")
+        records = [f for f in job.get("files", []) if f.get("kind") in ("video", "merged")]
+        archive = _build_archive(records, f"reelporter-{job_id}")
+        return _send_archive(archive, f"{job['title']}.zip")
+
+    @app.get("/api/files")
+    def files():
+        try:
+            limit = int(request.args.get("limit", "200"))
+        except ValueError:
+            limit = 200
+        return jsonify({"ok": True, "files": db.list_files(limit)})
+
+    @app.get("/api/files/<file_id>/stream")
+    def stream_file(file_id: str):
+        record = db.get_file(file_id)
+        if not record:
+            raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
+        path = Path(record["path"])
+        if not path.exists() or not path.is_file() or not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        return send_file(
+            path,
+            as_attachment=False,
+            download_name=record["name"],
+            mimetype=record.get("mime") or "video/mp4",
+            conditional=True,
+            max_age=0,
+        )
+
+    @app.get("/api/files/<file_id>/download")
+    def download_file(file_id: str):
+        record = db.get_file(file_id)
+        if not record:
+            raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
+        path = Path(record["path"])
+        if not path.exists() or not path.is_file() or not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        return send_file(
+            path,
+            as_attachment=True,
+            download_name=record["name"],
+            mimetype=record.get("mime") or "application/octet-stream",
+            conditional=True,
+            max_age=0,
+        )
+
+    @app.delete("/api/files/<file_id>")
+    def delete_file(file_id: str):
+        record = db.get_file(file_id)
+        if not record:
+            raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
+        path = Path(record["path"])
+        if path.exists() and _is_within(path, config.DOWNLOAD_DIR):
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise engine.EngineError(f"无法删除文件，可能仍被播放器占用：{exc}", 409, "file_in_use") from exc
+        db.delete_file_record(file_id)
+        return jsonify({"ok": True})
+
+    @app.post("/api/files/archive")
+    def archive_files():
+        body = _json_body()
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not ids:
+            raise engine.EngineError("请选择要打包的文件。", 400, "bad_request")
+        if len(ids) > 200:
+            raise engine.EngineError("一次最多打包 200 个文件。", 400, "bad_request")
+        records = []
+        for file_id in ids:
+            record = db.get_file(str(file_id))
+            if record:
+                records.append(record)
+        archive = _build_archive(records, "reelporter-selection")
+        return _send_archive(archive, f"ReelPorter-素材-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+
+    return app

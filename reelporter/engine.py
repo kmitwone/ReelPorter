@@ -1,0 +1,1275 @@
+"""Adapter around the CharlesPikachu/videodl engine plus collection expansion."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import requests
+
+from . import config, tiktok
+
+_ENGINE_LOCK = threading.Lock()
+_ENGINE_READY = False
+_CACHE_LOCK = threading.Lock()
+_ITEM_CACHE: "OrderedDict[str, tuple[float, Any]]" = OrderedDict()
+
+URL_RE = re.compile(r"https?://[^\s<>\"'，。；、）】》]+", re.IGNORECASE)
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+)
+
+PLATFORM_NAMES = {
+    "BilibiliVideoClient": "哔哩哔哩",
+    "YouTubeVideoClient": "YouTube",
+    "DouyinVideoClient": "抖音",
+    "KuaishouVideoClient": "快手",
+    "RednoteVideoClient": "小红书",
+    "WeiboVideoClient": "微博",
+    "AcFunVideoClient": "AcFun",
+    "TencentVideoClient": "腾讯视频",
+    "IQiyiVideoClient": "爱奇艺",
+    "YoukuVideoClient": "优酷",
+    "MGTVVideoClient": "芒果 TV",
+    "CCTVVideoClient": "央视网",
+    "CCTVNewsVideoClient": "央视新闻",
+    "XiguaVideoClient": "西瓜视频",
+    "HaokanVideoClient": "好看视频",
+    "HuyaVideoClient": "虎牙",
+    "DouyinVideoClient": "抖音",
+    "DailymotionVideoClient": "Dailymotion",
+    "RedditVideoClient": "Reddit",
+    "TEDVideoClient": "TED",
+    "TedVideoClient": "TED",
+    "XinpianchangVideoClient": "新片场",
+    "XuexiCNVideoClient": "学习强国",
+    "SohuVideoClient": "搜狐视频",
+    "PipixVideoClient": "皮皮虾",
+    "WeishiVideoClient": "微视",
+    "KugouMVVideoClient": "酷狗 MV",
+    "BaiduTiebaVideoClient": "百度贴吧",
+    "ZhihuVideoClient": "知乎",
+    "IYFVideoClient": "爱壹帆",
+    "RutubeVideoClient": "Rutube",
+    "KakaoVideoClient": "Kakao TV",
+    "ArteTVVideoClient": "Arte TV",
+    "DailyMotionVideoClient": "Dailymotion",
+    "TikTokShortDramaClient": "TikTok 短剧",
+    "TikTokVideoClient": "TikTok",
+    "WebMediaGrabber": "直链媒体",
+}
+
+
+class EngineError(Exception):
+    def __init__(self, message: str, status: int = 422, code: str = "parse_failed"):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+@dataclass
+class EngineOptions:
+    source: str = ""
+    cookies: str = ""
+    proxy: str = ""
+    common_only: bool = False
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any] | None) -> "EngineOptions":
+        raw = raw or {}
+        source = str(raw.get("source") or "").strip()
+        cookies = str(raw.get("cookies") or "").strip()
+        proxy = str(raw.get("proxy") or "").strip()
+        common_only = bool(raw.get("common_only", False))
+        if len(source) > 80 or (source and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", source)):
+            raise EngineError("解析源名称不合法。", 400, "bad_request")
+        if len(cookies) > config.MAX_COOKIES_LENGTH:
+            raise EngineError("Cookie 内容过长。", 400, "bad_request")
+        if proxy:
+            parsed = urlparse(proxy)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or len(proxy) > 500:
+                raise EngineError("代理地址仅支持 http:// 或 https:// 开头，例如 http://127.0.0.1:7890。", 400, "bad_request")
+        return cls(source=source, cookies=cookies, proxy=proxy, common_only=common_only)
+
+    def fingerprint(self) -> str:
+        import hashlib
+
+        raw = json.dumps(
+            [self.source, self.cookies, self.proxy, self.common_only], ensure_ascii=False
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _import_engine():
+    global _ENGINE_READY
+    if _ENGINE_READY:
+        return
+    with _ENGINE_LOCK:
+        if _ENGINE_READY:
+            return
+        src = str(config.ENGINE_SRC_DIR)
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        # Importing the package registers every platform and common parser.
+        import videodl as _videodl_pkg  # noqa: F401
+        from videodl import videodl as _vd  # noqa: F401
+        from videodl import modules as _modules  # noqa: F401
+        _ENGINE_READY = True
+
+
+def _vd():
+    _import_engine()
+    from videodl import videodl as vd
+
+    return vd
+
+
+def _modules():
+    _import_engine()
+    from videodl import modules as modules
+
+    return modules
+
+
+def extract_urls(text: str) -> list[str]:
+    seen: set[str] = set()
+    urls: list[str] = []
+    for match in URL_RE.finditer(str(text or "")):
+        url = match.group(0).rstrip(").,;:!?，。；：！？")
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def validate_url(url: str) -> str:
+    url = str(url or "").strip()
+    if not url or len(url) > config.MAX_URL_LENGTH:
+        raise EngineError("请输入有效的视频链接。", 400, "bad_request")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise EngineError("仅支持 http:// 或 https:// 开头的链接。", 400, "bad_request")
+    return url
+
+
+def _request_overrides(options: EngineOptions, source: str | None = None) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if options.proxy:
+        proxies = {"http": options.proxy, "https": options.proxy}
+        overrides["proxies"] = proxies
+    return overrides
+
+
+def _client_cfg(source: str, work_dir: Path, options: EngineOptions) -> dict[str, Any]:
+    return {
+        "type": source,
+        "auto_set_proxies": False,
+        "random_update_ua": False,
+        "max_retries": 3,
+        "maintain_session": False,
+        "logger_handle": _modules().LoggerHandle(),
+        "disable_print": True,
+        "work_dir": str(work_dir),
+        "freeproxy_settings": None,
+        "default_search_cookies": {},
+        "default_download_cookies": options.cookies or {},
+        "default_parse_cookies": options.cookies or {},
+    }
+
+
+def _all_source_names() -> list[str]:
+    modules = _modules()
+    return list(modules.VideoClientBuilder.REGISTERED_MODULES.keys()) + list(
+        modules.CommonVideoClientBuilder.REGISTERED_MODULES.keys()
+    )
+
+
+class _DirectMediaParser:
+    """Adapter so WebMediaGrabber can be selected explicitly like any other source."""
+
+    def __init__(self, options: EngineOptions):
+        cfg = _client_cfg("WebMediaGrabber", config.PARSE_WORK_DIR, options)
+        cfg.pop("type", None)
+        self.grabber = _modules().WebMediaGrabber(**cfg)
+        self.overrides = _request_overrides(options)
+
+    def parsefromurl(self, url: str):
+        return self.grabber.parsefromurl(url, request_overrides=self.overrides)
+
+
+def _validate_source(options: EngineOptions) -> None:
+    if not options.source:
+        return
+    names = set(_all_source_names())
+    if options.source not in names and options.source != "WebMediaGrabber":
+        raise EngineError(f"未找到解析源：{options.source}", 400, "bad_request")
+
+
+def _make_parser(options: EngineOptions):
+    vd = _vd()
+    modules = _modules()
+    _validate_source(options)
+    if options.source == "WebMediaGrabber":
+        return _DirectMediaParser(options)
+    proxy = _request_overrides(options)
+    if options.source:
+        names = [options.source]
+        cfg = {name: _client_cfg(name, config.PARSE_WORK_DIR, options) for name in names}
+        overrides = {name: copy.deepcopy(proxy) for name in names}
+        is_common = options.source in modules.CommonVideoClientBuilder.REGISTERED_MODULES
+        return vd.VideoClient(
+            allowed_video_sources=names,
+            init_video_clients_cfg=cfg,
+            requests_overrides=overrides,
+            clients_threadings={name: 1 for name in names},
+            apply_common_video_clients_only=is_common,
+        )
+    names = _all_source_names()
+    cfg = {name: _client_cfg(name, config.PARSE_WORK_DIR, options) for name in names}
+    overrides = {name: copy.deepcopy(proxy) for name in names + ["WebMediaGrabber"]}
+    return vd.VideoClient(
+        allowed_video_sources=names,
+        init_video_clients_cfg=cfg,
+        requests_overrides=overrides,
+        clients_threadings={name: 1 for name in names + ["WebMediaGrabber"]},
+    )
+
+
+def _api_get(url: str, options: EngineOptions, params: dict[str, Any] | None = None, referer: str = "https://www.bilibili.com/") -> dict[str, Any]:
+    headers = {"User-Agent": USER_AGENT, "Referer": referer, "Accept": "application/json, text/plain, */*"}
+    if options.cookies:
+        headers["Cookie"] = options.cookies
+    kwargs: dict[str, Any] = {"headers": headers, "params": params, "timeout": 18}
+    if options.proxy:
+        kwargs["proxies"] = {"http": options.proxy, "https": options.proxy}
+    resp = requests.get(url, **kwargs)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("code") not in (0, None):
+        raise RuntimeError(data.get("message") or f"Bilibili API code {data.get('code')}")
+    return data
+
+
+def _resolve_short_url(url: str, options: EngineOptions) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host not in ("b23.tv", "bili2233.cn") and not tiktok.is_short_host(url):
+        return url
+    headers = {"User-Agent": USER_AGENT}
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": 10, "allow_redirects": True, "stream": True}
+    if options.proxy:
+        kwargs["proxies"] = {"http": options.proxy, "https": options.proxy}
+    try:
+        resp = requests.get(url, **kwargs)
+        final_url = resp.url
+        resp.close()
+        return final_url
+    except Exception:
+        return url
+
+
+def _bili_cover(url: str | None) -> str | None:
+    if not url:
+        return None
+    url = str(url)
+    if url.startswith("//"):
+        url = "https:" + url
+    return url if url.startswith(("http://", "https://")) else None
+
+
+def _collection_item(bvid: str, title: str, cover: str | None, duration: Any, index: int, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        dur = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        dur = None
+    item = {
+        "bvid": bvid,
+        "title": re.sub(r"\s+", " ", str(title or f"第 {index} 集")).strip(),
+        "cover": _bili_cover(cover),
+        "duration": dur,
+        "page_url": f"https://www.bilibili.com/video/{bvid}",
+        "source": "BilibiliVideoClient",
+        "platform": "哔哩哔哩",
+    }
+    if extra:
+        item.update(extra)
+    return item
+
+
+def _fetch_bili_season(mid: str, season_id: str, options: EngineOptions) -> tuple[str, list[dict[str, Any]], bool]:
+    referer = f"https://space.bilibili.com/{mid}/lists/{season_id}"
+    first = _api_get(
+        "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list",
+        options,
+        {
+            "mid": mid,
+            "season_id": season_id,
+            "sort_reverse": "false",
+            "page_num": 1,
+            "page_size": 100,
+        },
+        referer,
+    )
+    data = first.get("data") or {}
+    meta = data.get("meta") or {}
+    title = str(meta.get("name") or meta.get("title") or f"哔哩哔哩合集 {season_id}")
+    total = int(meta.get("total") or (data.get("page") or {}).get("total") or 0)
+    archives = list(data.get("archives") or [])
+    page = 2
+    while len(archives) < min(total or config.MAX_COLLECTION_ITEMS, config.MAX_COLLECTION_ITEMS) and page <= 8:
+        if total and len(archives) >= total:
+            break
+        resp = _api_get(
+            "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list",
+            options,
+            {
+                "mid": mid,
+                "season_id": season_id,
+                "sort_reverse": "false",
+                "page_num": page,
+                "page_size": 100,
+            },
+            referer,
+        )
+        more = ((resp.get("data") or {}).get("archives")) or []
+        if not more:
+            break
+        archives.extend(more)
+        page += 1
+    truncated = bool(total and total > config.MAX_COLLECTION_ITEMS)
+    entries = [
+        _collection_item(
+            str(a.get("bvid") or ""),
+            a.get("title") or "",
+            a.get("cover") or a.get("pic"),
+            a.get("duration"),
+            i + 1,
+            {"aid": a.get("aid")},
+        )
+        for i, a in enumerate(archives[: config.MAX_COLLECTION_ITEMS])
+        if a.get("bvid")
+    ]
+    return title, entries, truncated
+
+
+def _fetch_bili_series(mid: str, series_id: str, options: EngineOptions) -> tuple[str, list[dict[str, Any]], bool]:
+    referer = f"https://space.bilibili.com/{mid}/channel/seriesdetail?sid={series_id}"
+    archives: list[dict[str, Any]] = []
+    title = f"哔哩哔哩系列 {series_id}"
+    total = 0
+    for page in range(1, 9):
+        resp = _api_get(
+            "https://api.bilibili.com/x/series/archives",
+            options,
+            {
+                "mid": mid,
+                "series_id": series_id,
+                "only_normal": "true",
+                "sort": "desc",
+                "pn": page,
+                "ps": 100,
+            },
+            referer,
+        )
+        data = resp.get("data") or {}
+        if page == 1:
+            meta = data.get("meta") or {}
+            title = str(meta.get("name") or title)
+            total = int((data.get("page") or {}).get("total") or 0)
+        more = list(data.get("archives") or [])
+        if not more:
+            break
+        archives.extend(more)
+        if len(archives) >= min(total or config.MAX_COLLECTION_ITEMS, config.MAX_COLLECTION_ITEMS):
+            break
+    truncated = bool(total and total > config.MAX_COLLECTION_ITEMS)
+    entries = [
+        _collection_item(
+            str(a.get("bvid") or ""),
+            a.get("title") or "",
+            a.get("cover") or a.get("pic"),
+            a.get("duration"),
+            i + 1,
+        )
+        for i, a in enumerate(archives[: config.MAX_COLLECTION_ITEMS])
+        if a.get("bvid")
+    ]
+    return title, entries, truncated
+
+
+def _fetch_bili_fav(mid: str, fid: str, options: EngineOptions) -> tuple[str, list[dict[str, Any]], bool]:
+    referer = f"https://space.bilibili.com/{mid}/favlist?fid={fid}"
+    entries: list[dict[str, Any]] = []
+    title = f"哔哩哔哩收藏夹 {fid}"
+    total = 0
+    for page in range(1, 16):
+        resp = _api_get(
+            "https://api.bilibili.com/x/v3/fav/resource/list",
+            options,
+            {"media_id": fid, "pn": page, "ps": 20, "platform": "web"},
+            referer,
+        )
+        data = resp.get("data") or {}
+        info = data.get("info") or {}
+        if page == 1:
+            title = str(info.get("title") or title)
+            total = int(info.get("media_count") or 0)
+        medias = list(data.get("medias") or [])
+        if not medias:
+            break
+        for media in medias:
+            bvid = media.get("bvid")
+            if not bvid:
+                continue
+            entries.append(
+                _collection_item(
+                    str(bvid),
+                    media.get("title") or "",
+                    media.get("cover"),
+                    media.get("duration"),
+                    len(entries) + 1,
+                    {"aid": media.get("id")},
+                )
+            )
+            if len(entries) >= config.MAX_COLLECTION_ITEMS:
+                break
+        if len(entries) >= config.MAX_COLLECTION_ITEMS or not data.get("has_more"):
+            break
+    truncated = bool(total and total > config.MAX_COLLECTION_ITEMS)
+    return title, entries, truncated
+
+
+def _resolve_collection(url: str, options: EngineOptions) -> dict[str, Any] | None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("space.bilibili.com", "www.bilibili.com", "m.bilibili.com", "bilibili.com"):
+        return None
+    query = parse_qs(parsed.query)
+    path = parsed.path or ""
+
+    mid = season_id = series_id = fav_id = None
+    m = re.match(r"^/(\d+)/lists/(\d+)/?$", path)
+    if m:
+        mid, season_id = m.group(1), m.group(2)
+        list_type = (query.get("type") or ["season"])[0].lower()
+        if list_type == "series":
+            series_id, season_id = season_id, None
+    m = re.match(r"^/(\d+)/channel/collectiondetail/?$", path)
+    if m:
+        mid = m.group(1)
+        season_id = (query.get("sid") or [None])[0]
+    m = re.match(r"^/(\d+)/channel/seriesdetail/?$", path)
+    if m:
+        mid = m.group(1)
+        series_id = (query.get("sid") or [None])[0]
+    m = re.match(r"^/(\d+)/favlist/?$", path)
+    if m:
+        mid = m.group(1)
+        fav_id = (query.get("fid") or [None])[0]
+    if host.startswith("space.") and not mid:
+        m = re.match(r"^/(\d+)/", path)
+        if m:
+            mid = m.group(1)
+
+    if not mid or not any((season_id, series_id, fav_id)):
+        return None
+
+    try:
+        if fav_id:
+            title, entries, truncated = _fetch_bili_fav(mid, str(fav_id), options)
+        elif series_id:
+            title, entries, truncated = _fetch_bili_series(mid, str(series_id), options)
+        else:
+            title, entries, truncated = _fetch_bili_season(mid, str(season_id), options)
+    except Exception as exc:
+        raise EngineError(f"合集列表获取失败：{exc}。私密合集或收藏夹可能需要填写 Cookie。", 422, "collection_failed") from exc
+    if not entries:
+        raise EngineError("没有在这个合集里找到可下载的视频，可能是空列表、私密列表或链接已失效。", 422, "collection_empty")
+    return {
+        "title": title,
+        "collection": True,
+        "collection_title": title,
+        "platform": "哔哩哔哩",
+        "source": "BilibiliVideoClient",
+        "entries": entries,
+        "truncated": truncated,
+        "total_hint": len(entries),
+    }
+
+
+def _safe_text(value: Any, fallback: str = "未命名视频") -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:300] or fallback
+
+
+def _find_duration(value: Any, depth: int = 0) -> float | None:
+    if depth > 4:
+        return None
+    if isinstance(value, dict):
+        for key in ("duration", "timelength", "length"):
+            candidate = value.get(key)
+            if isinstance(candidate, (int, float)) and 0 < candidate < 60 * 60 * 24:
+                if key == "timelength" and candidate > 10000:
+                    return round(candidate / 1000, 2)
+                return float(candidate)
+        for key in ("x/web-interface/view", "data", "video_info", "arc", "page_info"):
+            if key in value:
+                found = _find_duration(value[key], depth + 1)
+                if found:
+                    return found
+    elif isinstance(value, list) and value:
+        return _find_duration(value[0], depth + 1)
+    return None
+
+
+def _video_meta(info: Any, index: int, fallback_title: str, page_url: str) -> dict[str, Any]:
+    source = _safe_text(getattr(info, "source", "") or "videodl", "videodl")
+    title = _safe_text(getattr(info, "title", "") or fallback_title or f"视频 {index + 1}", f"视频 {index + 1}")
+    ext = re.sub(r"[^A-Za-z0-9]", "", str(getattr(info, "ext", "") or "mp4")).lower() or "mp4"
+    cover = _bili_cover(getattr(info, "cover_url", None))
+    duration = _find_duration(info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else None)
+    if duration is None:
+        extra = getattr(info, "duration", None)
+        if isinstance(extra, (int, float)):
+            duration = float(extra)
+    return {
+        "title": title,
+        "source": source,
+        "platform": PLATFORM_NAMES.get(source, re.sub(r"VideoClient$", "", source) or "videodl"),
+        "page_url": page_url,
+        "ext": ext,
+        "cover": cover,
+        "duration": duration,
+        "lazy": False,
+    }
+
+
+def _related_collection(infos: list[Any], options: EngineOptions) -> dict[str, Any] | None:
+    for info in infos:
+        raw = getattr(info, "raw_data", None)
+        if not isinstance(raw, dict):
+            continue
+        view = ((raw.get("x/web-interface/view") or {}).get("data") or {}) if isinstance(raw.get("x/web-interface/view"), dict) else {}
+        season = view.get("ugc_season") if isinstance(view, dict) else None
+        if not isinstance(season, dict):
+            continue
+        episodes: list[dict[str, Any]] = []
+        for section in season.get("sections") or []:
+            if not isinstance(section, dict):
+                continue
+            for ep in section.get("episodes") or section.get("archives") or []:
+                if not isinstance(ep, dict):
+                    continue
+                arc = ep.get("arc") if isinstance(ep.get("arc"), dict) else {}
+                bvid = ep.get("bvid") or arc.get("bvid")
+                if not bvid:
+                    continue
+                episodes.append(
+                    {
+                        "bvid": bvid,
+                        "title": ep.get("title") or arc.get("title") or "",
+                        "cover": arc.get("pic") or ep.get("cover"),
+                        "duration": arc.get("duration") or ep.get("duration"),
+                    }
+                )
+        if len(episodes) <= 1:
+            continue
+        season_id = season.get("id")
+        mid = season.get("mid")
+        if not season_id or not mid:
+            continue
+        return {
+            "title": season.get("title") or "所属合集",
+            "url": f"https://space.bilibili.com/{mid}/lists/{season_id}?type=season",
+            "count": len(episodes),
+            "episodes": episodes[: config.MAX_COLLECTION_ITEMS],
+        }
+    return None
+
+
+def _cache_put(token: str, info: Any) -> None:
+    now = time.time()
+    with _CACHE_LOCK:
+        _ITEM_CACHE[token] = (now + config.PARSE_CACHE_TTL, info)
+        _ITEM_CACHE.move_to_end(token)
+        while len(_ITEM_CACHE) > config.PARSE_CACHE_MAX:
+            _ITEM_CACHE.popitem(last=False)
+
+
+def _cache_get(token: str) -> Any | None:
+    now = time.time()
+    with _CACHE_LOCK:
+        entry = _ITEM_CACHE.get(token)
+        if not entry:
+            return None
+        expires, info = entry
+        if expires < now:
+            _ITEM_CACHE.pop(token, None)
+            return None
+        _ITEM_CACHE.move_to_end(token)
+        return info
+
+
+def _prune_cache() -> None:
+    now = time.time()
+    with _CACHE_LOCK:
+        for token in [key for key, (expires, _) in _ITEM_CACHE.items() if expires < now]:
+            _ITEM_CACHE.pop(token, None)
+
+
+def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    try:
+        catalog = tiktok.fetch_catalog(match["drama_id"], options)
+    except tiktok.TikTokError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    except Exception as exc:
+        raise EngineError(f"TikTok 短剧目录获取失败：{exc}", 422, "tiktok_detail_failed") from exc
+    items: list[dict[str, Any]] = []
+    for episode in catalog["episodes"]:
+        token = uuid.uuid4().hex
+        items.append(
+            {
+                "id": token,
+                "token": token,
+                "title": episode["title"],
+                "source": episode["source"],
+                "platform": episode["platform"],
+                "page_url": episode["page_url"],
+                "ext": "mp4",
+                "cover": episode.get("cover") or catalog.get("cover"),
+                "duration": episode.get("duration"),
+                "lazy": True,
+            }
+        )
+    warnings: list[str] = []
+    if catalog.get("truncated"):
+        warnings.append(
+            f"该剧共 {catalog.get('total_expected') or '更多'} 集，当前最多展开前 {config.MAX_COLLECTION_ITEMS} 集。"
+        )
+    if catalog.get("missing"):
+        shown = "、".join(str(n) for n in catalog["missing"][:12])
+        warnings.append(f"目录中缺少第 {shown} 集，可能尚未上线或地区不可见。")
+    if not options.cookies:
+        warnings.append("整剧目录已展开。TikTok 短剧播放需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    else:
+        warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取每集播放地址；如提示登录失效，请重新复制 Cookie。")
+    if len(input_urls) > 1:
+        warnings.append("一次解析一个链接；其余链接将在输入框里按顺序继续解析。")
+    return {
+        "input_url": input_urls[0],
+        "url": url,
+        "title": catalog["title"],
+        "platform": "TikTok 短剧",
+        "source": "TikTokShortDramaClient",
+        "collection": len(items) > 1,
+        "collection_title": catalog["title"],
+        "items": items,
+        "related_collection": None,
+        "truncated": bool(catalog.get("truncated")),
+        "requires_login": not bool(options.cookies),
+        "total_episodes": len(items),
+        "drama_id": catalog["drama_id"],
+        "warnings": warnings,
+    }
+
+
+def _run_with_timeout(fn, timeout: float, code: str, message: str) -> Any:
+    """Run fn in a daemon thread and fail fast instead of hanging the request forever."""
+    result: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller thread
+            result["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise EngineError(message, 504, code)
+    if "error" in result:
+        exc = result["error"]
+        if isinstance(exc, EngineError):
+            raise exc
+        if isinstance(exc, Exception):
+            raise EngineError(f"解析失败：{exc}", 422, "parse_failed") from exc
+        raise EngineError("解析过程中出现异常，请重试。", 500, "internal_error")
+    return result.get("value")
+
+
+def _parse_tiktok_video(url: str, kind: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    video_id = str(kind.get("video_id") or "")
+    if not video_id:
+        raise EngineError("这个 TikTok 视频链接里没有识别到视频 ID，请重新复制链接。", 422, "tiktok_bad_url")
+    user = str(kind.get("user") or "")
+    page_url = f"https://www.tiktok.com/{'@' + user + '/' if user else ''}video/{video_id}?item_id={video_id}"
+    warnings = []
+    if not options.cookies:
+        warnings.append("TikTok 视频下载通常需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    else:
+        warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取播放地址；如提示登录失效，请重新复制 Cookie。")
+    warnings.append("标题与封面会在下载时读取，这里先显示占位名称。")
+    return {
+        "input_url": input_urls[0],
+        "url": url,
+        "title": f"TikTok 视频 {video_id}",
+        "platform": "TikTok",
+        "source": "TikTokVideoClient",
+        "collection": False,
+        "collection_title": None,
+        "items": [
+            {
+                "id": video_id,
+                "token": uuid.uuid4().hex,
+                "title": f"TikTok 视频 {video_id}",
+                "source": "TikTokVideoClient",
+                "platform": "TikTok",
+                "page_url": page_url,
+                "ext": "mp4",
+                "cover": None,
+                "duration": None,
+                "lazy": True,
+                "video_id": video_id,
+            }
+        ],
+        "related_collection": None,
+        "truncated": False,
+        "requires_login": not bool(options.cookies),
+        "warnings": warnings,
+    }
+
+
+def _parse_tiktok_profile(url: str, kind: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    username = str(kind.get("user") or "").strip()
+    if not username:
+        raise EngineError("这个 TikTok 主页链接里没有识别到账号名，请重新复制链接。", 422, "tiktok_bad_url")
+    try:
+        listing = tiktok.fetch_profile_videos(username, options, limit=config.MAX_PROFILE_ITEMS)
+    except tiktok.TikTokError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    videos = listing["items"]
+    items: list[dict[str, Any]] = []
+    for video in videos:
+        video_id = str(video["video_id"])
+        items.append(
+            {
+                "id": video_id,
+                "token": uuid.uuid4().hex,
+                "title": video.get("title") or f"TikTok 视频 {video_id}",
+                "source": "TikTokVideoClient",
+                "platform": "TikTok",
+                "page_url": f"{video['page_url']}?item_id={video_id}",
+                "ext": "mp4",
+                "cover": video.get("cover") or None,
+                "duration": None,
+                "lazy": True,
+                "video_id": video_id,
+            }
+        )
+    title = f"{listing.get('nickname') or username} 的 TikTok 主页"
+    warnings: list[str] = []
+    if listing.get("truncated"):
+        warnings.append(f"主页视频较多，当前只展开前 {len(items)} 条。")
+    if not options.cookies:
+        warnings.append("视频列表已展开。TikTok 播放地址通常需要登录：下载前请在「解析设置 → Cookie」粘贴已登录 TikTok 的浏览器 Cookie。")
+    else:
+        warnings.append("下载时将使用「解析设置」中已填写的 TikTok Cookie 获取每条视频的播放地址。")
+    return {
+        "input_url": input_urls[0],
+        "url": url,
+        "title": title,
+        "platform": "TikTok",
+        "source": "TikTokVideoClient",
+        "collection": len(items) > 1,
+        "collection_title": title,
+        "items": items,
+        "related_collection": None,
+        "truncated": bool(listing.get("truncated")),
+        "requires_login": not bool(options.cookies),
+        "profile_username": username,
+        "warnings": warnings,
+    }
+
+
+def parse_url(text: str, raw_options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse one URL (or the first URL in pasted text) and return UI metadata."""
+    options = EngineOptions.from_raw(raw_options)
+    urls = extract_urls(text)
+    if not urls:
+        raise EngineError("没有识别到链接，请粘贴以 http:// 或 https:// 开头的视频地址。", 400, "bad_request")
+    url = validate_url(urls[0])
+    url = _resolve_short_url(url, options)
+    if tiktok.is_tiktok_url(url):
+        kind = tiktok.classify_url(url)
+        if kind["kind"] == "drama":
+            return _parse_tiktok_shortdrama(url, kind, options, urls)
+        if kind["kind"] == "video":
+            return _run_with_timeout(
+                lambda: _parse_tiktok_video(url, kind, options, urls),
+                config.PARSE_TIMEOUT,
+                "parse_timeout",
+                "解析超时：TikTok 没有在这段时间内返回结果，请稍后重试或直接粘贴单条视频链接。",
+            )
+        if kind["kind"] == "profile":
+            return _run_with_timeout(
+                lambda: _parse_tiktok_profile(url, kind, options, urls),
+                config.PARSE_TIMEOUT,
+                "parse_timeout",
+                "解析超时：读取 TikTok 主页用了太久（网络慢、页面需要验证，或视频过多）。请稍后重试，或在「解析设置」填写 Cookie 后重试。",
+            )
+        raise EngineError(
+            "这个 TikTok 链接不是单条视频，也不是短剧或作者主页，暂时无法解析。请粘贴单条视频链接（/@账号/video/…）"
+            "、短剧链接（/shortdrama/episode/…），或作者主页链接（/@账号）。",
+            422,
+            "tiktok_unsupported",
+        )
+    shortdrama = tiktok.match_shortdrama_url(url)
+    if shortdrama:
+        return _parse_tiktok_shortdrama(url, shortdrama, options, urls)
+    collection = _resolve_collection(url, options)
+
+    cached_items: list[tuple[dict[str, Any], Any | None]] = []
+    related = None
+    truncated = False
+    if collection:
+        group_title = collection["title"]
+        for idx, entry in enumerate(collection["entries"]):
+            meta = {
+                "title": entry["title"],
+                "source": entry["source"],
+                "platform": entry["platform"],
+                "page_url": entry["page_url"],
+                "ext": "mp4",
+                "cover": entry.get("cover"),
+                "duration": entry.get("duration"),
+                "lazy": True,
+            }
+            cached_items.append((meta, None))
+        truncated = bool(collection.get("truncated"))
+    else:
+        parser = _make_parser(options)
+        infos = _run_with_timeout(
+            lambda: parser.parsefromurl(url) or [],
+            config.PARSE_TIMEOUT_GENERIC,
+            "parse_timeout",
+            "解析超时：这个平台没有在限定时间内返回结果，链接可能不可用，或需要登录 Cookie。可以换一个解析来源再试。",
+        )
+        infos = infos or []
+        valid = [info for info in infos if getattr(info, "with_valid_download_url", False)]
+        if not valid:
+            errors = [str(getattr(info, "err_msg", "") or "") for info in infos if getattr(info, "err_msg", "")]
+            hint = errors[0][:240] if errors else "解析器没有返回可下载地址，链接可能失效、需要登录 Cookie，或平台解析接口暂时不可用。"
+            raise EngineError(f"解析失败：{hint}", 422, "parse_failed")
+        first_meta = _video_meta(valid[0], 0, "视频", url)
+        group_title = first_meta["title"]
+        raw = getattr(valid[0], "raw_data", None)
+        if isinstance(raw, dict):
+            view = raw.get("x/web-interface/view")
+            if isinstance(view, dict) and isinstance(view.get("data"), dict):
+                vdata = view["data"]
+                if vdata.get("title"):
+                    group_title = _safe_text(vdata["title"], group_title)
+                if len(valid) > 1 and vdata.get("title"):
+                    group_title = _safe_text(vdata["title"], group_title)
+        for idx, info in enumerate(valid):
+            meta = _video_meta(info, idx, group_title, url)
+            # Bilibili multi-P pages have their own titles already; keep engine titles.
+            cached_items.append((meta, info))
+        related = _related_collection(valid, options)
+
+    result_items: list[dict[str, Any]] = []
+    for meta, info in cached_items:
+        token = uuid.uuid4().hex
+        item = dict(meta)
+        item["id"] = token
+        item["token"] = token
+        result_items.append(item)
+        if info is not None:
+            _cache_put(token, info)
+
+    response = {
+        "input_url": urls[0],
+        "url": url,
+        "title": group_title,
+        "platform": result_items[0]["platform"] if result_items else "videodl",
+        "source": result_items[0]["source"] if result_items else "",
+        "collection": len(result_items) > 1,
+        "collection_title": group_title if len(result_items) > 1 else None,
+        "items": result_items,
+        "related_collection": related,
+        "truncated": truncated,
+        "warnings": [],
+    }
+    if truncated:
+        response["warnings"].append(f"合集内容超过 {config.MAX_COLLECTION_ITEMS} 集，仅展示前 {config.MAX_COLLECTION_ITEMS} 集。")
+    if len(urls) > 1:
+        response["warnings"].append("一次解析一个链接；其余链接将在输入框里按顺序继续解析。")
+    return response
+
+
+def resolve_lazy_info(item: dict[str, Any], options: EngineOptions, work_dir: Path) -> Any:
+    """Resolve one collection entry into a full VideoInfo at download time."""
+    cached = _cache_get(item.get("token", ""))
+    if cached is not None:
+        return copy.deepcopy(cached)
+    page_url = validate_url(item.get("page_url") or "")
+    source_override = options.source
+    if source_override and source_override != "BilibiliVideoClient":
+        # The user explicitly chose another parser; respect it.
+        pass
+    elif item.get("source"):
+        options = EngineOptions(
+            source=item["source"], cookies=options.cookies, proxy=options.proxy, common_only=False
+        )
+    parser = _make_parser(options)
+    try:
+        infos = parser.parsefromurl(page_url) or []
+    except Exception as exc:
+        raise EngineError(f"解析分集失败：{exc}", 422, "parse_failed") from exc
+    valid = [info for info in infos if getattr(info, "with_valid_download_url", False)]
+    if not valid:
+        raise EngineError("解析分集失败：没有拿到可下载地址，可能需要 Cookie 或该分集已失效。", 422, "parse_failed")
+    # A collection entry URL points to one BV; take the first valid result.
+    return copy.deepcopy(valid[0])
+
+
+class LazyResolver:
+    """Per-job resolver. Keeps one logged-in browser session for TikTok short-drama episodes."""
+
+    def __init__(self, options: EngineOptions):
+        self.options = options
+        self._tiktok_session: tiktok.TikTokPlaybackSession | None = None
+
+    def resolve(self, item: dict[str, Any], work_dir: Path) -> Any:
+        if item.get("source") == "TikTokShortDramaClient":
+            return self._resolve_tiktok(item, work_dir)
+        if item.get("source") == "TikTokVideoClient":
+            return self._resolve_tiktok_video(item, work_dir)
+        return resolve_lazy_info(item, self.options, work_dir)
+
+    def _resolve_tiktok_video(self, item: dict[str, Any], work_dir: Path) -> Any:
+        video_id = str(item.get("video_id") or "")
+        page_url = str(item.get("page_url") or "")
+        if not video_id:
+            match = tiktok.VIDEO_RE.match(page_url) or tiktok.EMBED_RE.match(page_url)
+            if match:
+                video_id = match.group("video_id")
+        if not video_id:
+            raise EngineError("TikTok 条目缺少视频 ID，请重新解析链接。", 422, "tiktok_bad_item")
+        if self._tiktok_session is None:
+            self._tiktok_session = tiktok.TikTokPlaybackSession(self.options)
+        try:
+            data = self._tiktok_session.resolve_episode({**item, "item_id": video_id, "page_url": page_url})
+        except tiktok.TikTokError as exc:
+            raise EngineError(exc.message, 422, exc.code) from exc
+        VideoInfo = _modules().VideoInfo
+        episode_url = page_url or data.get("page_url") or "https://www.tiktok.com/"
+        headers = {"User-Agent": USER_AGENT, "Referer": episode_url}
+        info = VideoInfo(
+            source="WebMediaGrabber",
+            title=item.get("title") or data.get("title") or f"TikTok 视频 {video_id}",
+            download_url=data["download_url"],
+            ext="mp4",
+            save_path=str(Path(work_dir) / f"{video_id}.mp4"),
+            identifier=video_id,
+            cover_url=item.get("cover") or data.get("cover"),
+            default_download_headers=headers,
+            download_with_ffmpeg=False,
+            enable_nm3u8dlre=False,
+            download_with_aria2c=False,
+        )
+        info.duration = data.get("duration") or item.get("duration")
+        info.tiktok_video_id = video_id
+        return info
+
+    def _resolve_tiktok(self, item: dict[str, Any], work_dir: Path) -> Any:
+        page_url = str(item.get("page_url") or "")
+        query = parse_qs(urlparse(page_url).query)
+        item_id = (query.get("item_id") or [""])[0]
+        if not item_id:
+            raise EngineError("短剧条目缺少视频 ID，请重新解析整部短剧。", 422, "tiktok_bad_item")
+        if self._tiktok_session is None:
+            self._tiktok_session = tiktok.TikTokPlaybackSession(self.options)
+        try:
+            data = self._tiktok_session.resolve_episode({**item, "item_id": item_id})
+        except tiktok.TikTokError as exc:
+            raise EngineError(exc.message, 422, exc.code) from exc
+        VideoInfo = _modules().VideoInfo
+        episode_url = item.get("page_url") or data.get("page_url") or "https://www.tiktok.com/"
+        headers = {"User-Agent": USER_AGENT, "Referer": episode_url}
+        info = VideoInfo(
+            source="WebMediaGrabber",
+            title=item.get("title") or data.get("title") or "TikTok 短剧",
+            download_url=data["download_url"],
+            ext="mp4",
+            save_path=str(Path(work_dir) / f"{data.get('item_id') or uuid.uuid4().hex}.mp4"),
+            identifier=str(data.get("item_id") or ""),
+            cover_url=item.get("cover") or data.get("cover"),
+            default_download_headers=headers,
+            download_with_ffmpeg=False,
+            enable_nm3u8dlre=False,
+            download_with_aria2c=False,
+        )
+        info.duration = data.get("duration") or item.get("duration")
+        info.tiktok_episode = item.get("episode")
+        return info
+
+    def close(self) -> None:
+        if self._tiktok_session is not None:
+            try:
+                self._tiktok_session.close()
+            finally:
+                self._tiktok_session = None
+
+
+def _make_download_client(source: str, cfg: dict[str, Any]):
+    modules = _modules()
+    if source == "WebMediaGrabber":
+        local_cfg = dict(cfg)
+        local_cfg.pop("type", None)
+        return modules.WebMediaGrabber(**local_cfg)
+    if source in modules.VideoClientBuilder.REGISTERED_MODULES:
+        return modules.BuildVideoClient(module_cfg=cfg)
+    if source in modules.CommonVideoClientBuilder.REGISTERED_MODULES:
+        return modules.BuildCommonVideoClient(module_cfg=cfg)
+    raise EngineError(f"找不到下载器：{source}", 422, "download_failed")
+
+
+def _head_size(info: Any, options: EngineOptions) -> int | None:
+    """Best-effort expected size for progress reporting only."""
+    total = 0
+    urls: list[tuple[str, Any]] = []
+    if isinstance(getattr(info, "download_url", None), str) and str(info.download_url).startswith(("http://", "https://")):
+        if str(getattr(info, "ext", "")).lower() not in ("m3u8", "m3u", "mpd"):
+            urls.append((str(info.download_url), getattr(info, "default_download_headers", None)))
+    audio_url = getattr(info, "audio_download_url", None)
+    if isinstance(audio_url, str) and audio_url.startswith(("http://", "https://")):
+        urls.append((str(audio_url), getattr(info, "default_audio_download_headers", None)))
+    if not urls:
+        return None
+    for url, headers in urls:
+        try:
+            h = dict(headers or {})
+            h.setdefault("User-Agent", USER_AGENT)
+            if options.cookies:
+                h.setdefault("Cookie", options.cookies)
+            kwargs: dict[str, Any] = {"headers": h, "timeout": 5, "allow_redirects": True, "stream": True}
+            if options.proxy:
+                kwargs["proxies"] = {"http": options.proxy, "https": options.proxy}
+            resp = requests.head(url, **kwargs)
+            length = int(resp.headers.get("Content-Length") or 0)
+            if not length:
+                h["Range"] = "bytes=0-0"
+                resp.close()
+                resp = requests.get(url, headers=h, timeout=5, allow_redirects=True, stream=True, **({"proxies": kwargs["proxies"]} if options.proxy else {}))
+                content_range = resp.headers.get("Content-Range") or ""
+                m = re.search(r"/(\d+)$", content_range)
+                length = int(m.group(1)) if m else int(resp.headers.get("Content-Length") or 0)
+            resp.close()
+            if length > 0:
+                total += length
+        except Exception:
+            return None
+    return total or None
+
+
+def _directory_size(directory: Path) -> int:
+    total = 0
+    try:
+        for path in directory.rglob("*"):
+            if path.is_file():
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def download_one(
+    info: Any,
+    item: dict[str, Any],
+    sequence: int,
+    job_dir: Path,
+    options: EngineOptions,
+    progress_cb,
+    cancel_check,
+) -> Path:
+    """Download one VideoInfo using videodl, returning the verified output path."""
+    info = copy.deepcopy(info)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(getattr(info, "title", "") or item.get("title") or "video"))
+    safe_title = re.sub(r"\s+", " ", safe_title).strip(" .")[:90] or "video"
+    prefix = f"{sequence:02d} - {safe_title}" if sequence < 100 else f"{sequence:03d} - {safe_title}"
+    ext = re.sub(r"[^A-Za-z0-9]", "", str(getattr(info, "ext", "") or "mp4")).lower() or "mp4"
+    if ext not in ("mp4", "mkv", "webm", "flv", "mov", "m4v", "avi", "ts", "mp3", "m4a"):
+        ext = "mp4"
+    info.save_path = str(job_dir / f"{prefix}.{ext}")
+    if getattr(info, "audio_save_path", ""):
+        audio_ext = re.sub(r"[^A-Za-z0-9]", "", str(getattr(info, "audio_ext", "") or "m4a")).lower() or "m4a"
+        info.audio_save_path = str(job_dir / f"{prefix}.audio.{audio_ext}")
+
+    source = str(getattr(info, "source", "") or "")
+    if not source:
+        raise EngineError("下载器信息缺失。", 422, "download_failed")
+    cfg = _client_cfg(source, job_dir, options)
+    client = _make_download_client(source, cfg)
+    overrides = _request_overrides(options)
+    expected = _head_size(info, options)
+    baseline = _directory_size(job_dir)
+    before_files = {p.resolve() for p in job_dir.rglob("*") if p.is_file()}
+    stop = threading.Event()
+
+    def monitor():
+        while not stop.wait(0.6):
+            try:
+                current = max(0, _directory_size(job_dir) - baseline)
+                if expected and expected > 0:
+                    progress_cb(min(0.9, current / expected * 0.9), f"正在接收 {current / 1048576:.1f} / {expected / 1048576:.1f} MB")
+                else:
+                    progress_cb(-1, f"正在接收 {current / 1048576:.1f} MB")
+            except Exception:
+                # Progress reporting must never break a download.
+                pass
+
+    thread = threading.Thread(target=monitor, daemon=True)
+    thread.start()
+    try:
+        downloaded = client.download([info], num_threadings=1, request_overrides=overrides) or []
+    except Exception as exc:
+        raise EngineError(f"下载器执行失败：{exc}", 422, "download_failed") from exc
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+
+    output: Path | None = None
+    if downloaded:
+        candidate = Path(str(downloaded[0].save_path))
+        if candidate.exists() and candidate.is_file():
+            output = candidate
+    if output is None:
+        # Some upstream clients return an incomplete list; find the newest real media file.
+        candidates = []
+        for path in job_dir.glob("*"):
+            if not path.is_file() or path.stat().st_size <= 0:
+                continue
+            if path.resolve() in before_files:
+                continue  # never mistake an earlier item's file for this download's output
+            if path.suffix.lower() in (".part", ".tmp", ".txt", ".m3u8") or path.name.startswith("."):
+                continue
+            if ".audio." in path.name:
+                continue
+            candidates.append(path)
+        if candidates:
+            output = max(candidates, key=lambda p: p.stat().st_mtime)
+    if output is None or not output.exists() or output.stat().st_size <= 0:
+        raise EngineError("下载器没有生成有效文件。可能是解析地址已过期、需要 Cookie、FFmpeg 不受支持，或平台限制了下载。", 422, "download_failed")
+    try:
+        output.resolve().relative_to(job_dir.resolve())
+    except ValueError as exc:
+        raise EngineError("下载器返回了意外路径，已拒绝该文件。", 422, "download_failed") from exc
+    return output
+
+
+def probe_media(path: Path) -> dict[str, Any]:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return {"duration": None, "width": None, "height": None}
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return {"duration": None, "width": None, "height": None}
+        data = json.loads(proc.stdout or "{}")
+        streams = data.get("streams") or []
+        fmt = data.get("format") or {}
+        video = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
+        audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+        duration = fmt.get("duration") or (video or {}).get("duration")
+        return {
+            "duration": float(duration) if duration not in (None, "N/A") else None,
+            "width": int(video["width"]) if video and video.get("width") else None,
+            "height": int(video["height"]) if video and video.get("height") else None,
+            "has_video": video is not None,
+            "has_audio": audio is not None,
+            "video_codec": (video or {}).get("codec_name"),
+            "audio_codec": (audio or {}).get("codec_name"),
+            "size": int(fmt.get("size") or 0) or path.stat().st_size,
+        }
+    except Exception:
+        return {"duration": None, "width": None, "height": None, "has_video": False, "has_audio": False}
+
+
+def _tool_version(command: str) -> str | None:
+    exe = shutil.which(command)
+    if not exe:
+        return None
+    try:
+        lowered = command.lower()
+        if lowered in ("node", "node.exe"):
+            flag = "-v"
+        elif lowered in ("n_m3u8dl-re", "n_m3u8dl-re.exe"):
+            flag = "--version"
+        else:
+            flag = "-version"
+        proc = subprocess.run([exe, flag], capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5)
+        text = [line.strip() for line in (proc.stdout or proc.stderr or "").splitlines() if line.strip()]
+        return text[0][:120] if text else "已安装"
+    except Exception:
+        return "已安装"
+
+
+def engine_health() -> dict[str, Any]:
+    _prune_cache()
+    info: dict[str, Any] = {
+        "ready": False,
+        "version": None,
+        "platforms": [],
+        "common_sources": [],
+        "ffmpeg": _tool_version("ffmpeg"),
+        "ffprobe": _tool_version("ffprobe"),
+        "optional": {
+            "N_m3u8DL-RE": _tool_version("N_m3u8DL-RE"),
+            "aria2c": _tool_version("aria2c"),
+            "mp4decrypt": _tool_version("mp4decrypt"),
+            "node": _tool_version("node"),
+        },
+    }
+    try:
+        _import_engine()
+        import videodl as pkg
+        modules = _modules()
+        info["ready"] = True
+        info["version"] = getattr(pkg, "__version__", None)
+        info["platforms"] = [
+            {"id": name, "label": PLATFORM_NAMES.get(name, re.sub(r"VideoClient$", "", name))}
+            for name in modules.VideoClientBuilder.REGISTERED_MODULES.keys()
+        ]
+        info["common_sources"] = list(modules.CommonVideoClientBuilder.REGISTERED_MODULES.keys())
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info

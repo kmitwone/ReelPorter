@@ -1,0 +1,1465 @@
+/* ReelPorter frontend */
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  const STORAGE_KEY = "reelporter-options-v1";
+  const PARSE_ABORT_MS = 130000;
+
+  const ICONS = {
+    download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7.5v9l8-4.5z" fill="currentColor"/></svg>',
+    layer: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 8 4.5-8 4.5-8-4.5L12 4Zm-7.5 8L12 16.5 19.5 12M4.5 16 12 20.5 19.5 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    pack: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14 8.5 10.5M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V5h6v2m-8 0 1 12h8l1-12M10 10.5v5M14 10.5v5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5a2 2 0 0 1 2-2h3.5l2 2H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7.5Z" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>',
+    file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M6 18h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  };
+
+  const state = {
+    view: "download",
+    health: null,
+    parsed: null,
+    selection: new Set(),
+    collapsed: new Set(),
+    mergeMode: false,
+    queue: [],
+    parsing: false,
+    submitting: false,
+    jobs: [],
+    files: [],
+    libSelection: new Set(),
+    renderSig: {},
+    settings: { source: "", cookies: "", proxy: "" },
+    pollTimer: null,
+    jobRenderTimer: null,
+    libRenderTimer: null,
+    parseTimer: null,
+  };
+
+  /* ------------------------------ Helpers ------------------------------ */
+  async function api(path, options = {}) {
+    const init = { method: options.method || "GET", headers: {} };
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    if (options.signal) init.signal = options.signal;
+    let resp;
+    try {
+      resp = await fetch(path, init);
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      const error = new Error("无法连接本地服务，请确认控制面板进程仍在运行。");
+      error.code = "network";
+      throw error;
+    }
+    let data = null;
+    try { data = await resp.json(); } catch (_) { /* non-json */ }
+    if (!resp.ok) {
+      const error = new Error((data && data.error) || `请求失败（${resp.status}）`);
+      error.code = data && data.code;
+      error.status = resp.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+    return `${(n / 1073741824).toFixed(2)} GB`;
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.round(Number(seconds) || 0);
+    if (total <= 0) return "";
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (v) => String(v).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function formatTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    if (sameDay) return `今天 ${hhmm}`;
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+  }
+
+  function toast(message, tone = "info") {
+    const wrap = $("#toasts");
+    const node = el("div", `toast${tone === "error" ? " is-error" : tone === "success" ? " is-success" : ""}`);
+    node.textContent = message;
+    wrap.appendChild(node);
+    setTimeout(() => {
+      node.classList.add("is-leaving");
+      setTimeout(() => node.remove(), 260);
+    }, 3200);
+  }
+
+  function options() {
+    return {
+      source: state.settings.source || "",
+      cookies: state.settings.cookies || "",
+      proxy: state.settings.proxy || "",
+    };
+  }
+
+  /* ------------------------------ Navigation ------------------------------ */
+  const VIEW_LABELS = { download: "获取视频", tasks: "下载任务", library: "视频库" };
+  function switchView(name) {
+    if (!VIEW_LABELS[name]) return;
+    state.view = name;
+    $$(".nav-btn").forEach((btn) => {
+      const active = btn.dataset.view === name;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $$(".view").forEach((view) => view.classList.toggle("is-active", view.id === `view-${name}`));
+    $("#crumbText").textContent = VIEW_LABELS[name];
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (name === "tasks") loadJobs(true);
+    if (name === "library") loadFiles(true);
+  }
+
+  /* ------------------------------ Health & settings ------------------------------ */
+  async function loadHealth(showToast = false) {
+    try {
+      const data = await api("/api/health");
+      state.health = data;
+      const eng = data.engine || {};
+      const chip = $("#engineChip");
+      chip.classList.toggle("is-error", !eng.ready);
+      $("#engineLabel").textContent = eng.ready ? "解析引擎已就绪" : "引擎加载失败";
+      $("#engineVersion").textContent = eng.version ? `videodl v${eng.version} · ${eng.platforms.length + eng.common_sources.length} 个解析源` : "请查看解析设置";
+      populateSourceOptions();
+      renderEnv();
+      if (showToast) toast("引擎状态已刷新", "success");
+    } catch (err) {
+      $("#engineChip").classList.add("is-error");
+      $("#engineLabel").textContent = "无法连接本地服务";
+      $("#engineVersion").textContent = "请检查终端进程";
+    }
+  }
+
+  function populateSourceOptions() {
+    const select = $("#optSource");
+    const eng = state.health && state.health.engine;
+    if (!eng || !eng.ready) return;
+    const current = state.settings.source || "";
+    select.innerHTML = "";
+    select.appendChild(new Option("自动匹配（平台专用 → 通用解析）", ""));
+    const group1 = document.createElement("optgroup");
+    group1.label = "平台专用解析器";
+    (eng.platforms || []).forEach((p) => group1.appendChild(new Option(`${p.label} · ${p.id}`, p.id)));
+    group1.appendChild(new Option("直链 / 网页媒体嗅探 · WebMediaGrabber", "WebMediaGrabber"));
+    select.appendChild(group1);
+    const group2 = document.createElement("optgroup");
+    group2.label = "通用解析器";
+    (eng.common_sources || []).forEach((id) => group2.appendChild(new Option(id, id)));
+    select.appendChild(group2);
+    select.value = current;
+    if (select.value !== current) {
+      state.settings.source = "";
+      select.value = "";
+      persistSettings();
+    }
+  }
+
+  function renderEnv() {
+    const list = $("#envList");
+    const eng = state.health && state.health.engine;
+    if (!eng) return;
+    list.innerHTML = "";
+    const rows = [
+      ["解析引擎", eng.ready ? `videodl v${eng.version || "?"}` : "未就绪", !eng.ready],
+      ["FFmpeg（合并 / 流媒体）", eng.ffmpeg || "未安装", !eng.ffmpeg],
+      ["N_m3u8DL-RE（可选增强）", (eng.optional && eng.optional["N_m3u8DL-RE"]) || "未安装", !(eng.optional && eng.optional["N_m3u8DL-RE"])],
+      ["aria2c（可选加速）", (eng.optional && eng.optional.aria2c) || "未安装", !(eng.optional && eng.optional.aria2c)],
+      ["mp4decrypt（可选解密）", (eng.optional && eng.optional.mp4decrypt) || "未安装", !(eng.optional && eng.optional.mp4decrypt)],
+      ["Node.js（部分平台需要）", (eng.optional && eng.optional.node) || "未安装", !(eng.optional && eng.optional.node)],
+    ];
+    rows.forEach(([label, value, missing]) => {
+      const li = el("li", missing ? "is-missing" : "");
+      li.appendChild(el("span", "", label));
+      li.appendChild(el("code", "", value));
+      list.appendChild(li);
+    });
+  }
+
+  function loadSettings() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      if (saved && typeof saved === "object") {
+        state.settings = {
+          source: typeof saved.source === "string" ? saved.source : "",
+          cookies: typeof saved.cookies === "string" ? saved.cookies : "",
+          proxy: typeof saved.proxy === "string" ? saved.proxy : "",
+        };
+      }
+    } catch (_) { /* ignore corrupt settings */ }
+  }
+
+  function persistSettings() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings)); } catch (_) { /* storage unavailable */ }
+  }
+
+  function openSettings() {
+    $("#optSource").value = state.settings.source || "";
+    $("#optCookies").value = state.settings.cookies || "";
+    $("#optProxy").value = state.settings.proxy || "";
+    $("#settingsOverlay").hidden = false;
+    $("#settingsDrawer").classList.add("is-open");
+    $("#settingsDrawer").setAttribute("aria-hidden", "false");
+  }
+
+  function closeSettings() {
+    $("#settingsDrawer").classList.remove("is-open");
+    $("#settingsDrawer").setAttribute("aria-hidden", "true");
+    $("#settingsOverlay").hidden = true;
+  }
+
+  function saveSettings() {
+    const proxy = $("#optProxy").value.trim();
+    if (proxy && !/^https?:\/\/[^\s/]+/i.test(proxy)) {
+      toast("代理地址需以 http:// 或 https:// 开头", "error");
+      return;
+    }
+    state.settings = {
+      source: $("#optSource").value || "",
+      cookies: $("#optCookies").value.trim(),
+      proxy,
+    };
+    persistSettings();
+    if (state.parsed && state.settings.cookies && (state.parsed.warnings || []).some((w) => w.includes("播放需要登录"))) {
+      state.parsed.warnings = state.parsed.warnings.filter((w) => !w.includes("播放需要登录"));
+      if (!state.parsed.warnings.some((w) => w.includes("已保存 TikTok Cookie"))) {
+        state.parsed.warnings.push("已保存 TikTok Cookie，下载时将用它获取每集播放地址。");
+      }
+      state.parsed.requires_login = false;
+      renderResult();
+    }
+    closeSettings();
+    toast("解析设置已保存", "success");
+  }
+
+  /* ------------------------------ URL queue ------------------------------ */
+  function extractUrls(text) {
+    const matches = String(text || "").match(/https?:\/\/[^\s<>"'，。；、）】》]+/gi) || [];
+    const seen = new Set();
+    const out = [];
+    matches.forEach((raw) => {
+      const url = raw.replace(/[).,;:!?]+$/, "");
+      if (url && !seen.has(url)) { seen.add(url); out.push(url); }
+    });
+    return out;
+  }
+
+  function refreshQueueFromInput() {
+    const urls = extractUrls($("#urlInput").value);
+    const existing = new Map(state.queue.filter((q) => q.status === "pending").map((q) => [q.url, q]));
+    state.queue = urls.map((url) => existing.get(url) || { url, status: "pending" });
+    renderQueue();
+  }
+
+  function renderQueue() {
+    const wrap = $("#urlQueue");
+    const chips = state.queue.length > 1 || state.queue.some((q) => q.status !== "pending");
+    wrap.hidden = !chips;
+    wrap.innerHTML = "";
+    state.queue.forEach((entry, index) => {
+      if (!chips) return;
+      const chip = el("span", `queue-chip is-${entry.status}`);
+      chip.appendChild(el("i", "", entry.status === "done" ? "OK" : entry.status === "error" ? "!" : entry.status === "parsing" ? "…" : String(index + 1).padStart(2, "0")));
+      let label = entry.url;
+      try {
+        const u = new URL(entry.url);
+        label = `${u.hostname.replace(/^www\./, "")}${u.pathname.length > 1 ? u.pathname.slice(0, 26) : ""}`;
+      } catch (_) { /* keep raw */ }
+      chip.appendChild(el("span", "", label));
+      chip.title = entry.url;
+      wrap.appendChild(chip);
+    });
+    const count = state.queue.length;
+    $("#queueCounter").textContent = count > 1 ? `已识别 ${count} 条链接，将依次解析` : count === 1 ? "已识别 1 条链接" : "尚未添加链接";
+  }
+
+  function setParsingBusy(busy, text) {
+    state.parsing = busy;
+    const btn = $("#parseBtn");
+    btn.disabled = busy;
+    btn.classList.toggle("is-busy", busy);
+    clearInterval(state.parseTimer);
+    state.parseTimer = null;
+    if (!busy) {
+      btn.querySelector("span").textContent = "解析链接";
+      return;
+    }
+    const base = text || "正在解析";
+    const started = Date.now();
+    const label = btn.querySelector("span");
+    label.textContent = base;
+    state.parseTimer = setInterval(() => {
+      const secs = Math.floor((Date.now() - started) / 1000);
+      label.textContent = `${base} · ${secs}s`;
+    }, 1000);
+  }
+
+  async function startParse() {
+    if (state.parsing) return;
+    refreshQueueFromInput();
+    const firstIndex = state.queue.findIndex((q) => q.status === "pending");
+    if (firstIndex === -1) {
+      if (state.queue.length > 0) {
+        // Re-parse all completed/failed entries when user explicitly clicks again.
+        state.queue.forEach((q) => { q.status = "pending"; });
+      } else {
+        showError("请先粘贴一个视频或合集链接。");
+        $("#urlInput").focus();
+        return;
+      }
+    }
+    hideError();
+    setParsingBusy(true, "正在解析");
+    let successCount = 0;
+    const errors = [];
+    while (true) {
+      const next = state.queue.find((q) => q.status === "pending");
+      if (!next) break;
+      next.status = "parsing";
+      renderQueue();
+      const controller = new AbortController();
+      const guard = setTimeout(() => controller.abort(), PARSE_ABORT_MS);
+      try {
+        const data = await api("/api/parse", { method: "POST", body: { url: next.url, options: options() }, signal: controller.signal });
+        next.status = "done";
+        successCount += 1;
+        appendParsed(data);
+      } catch (err) {
+        next.status = "error";
+        if (err && err.name === "AbortError") {
+          errors.push(`${shortUrl(next.url)}：等待 ${Math.round(PARSE_ABORT_MS / 1000)} 秒仍未返回结果，已停止等待。可以重试，或在「解析设置」里填写 Cookie 后重新解析。`);
+        } else {
+          errors.push(`${shortUrl(next.url)}：${err.message}`);
+        }
+      } finally {
+        clearTimeout(guard);
+      }
+      renderQueue();
+    }
+    setParsingBusy(false);
+    if (successCount > 0) {
+      toast(state.parsed && state.parsed.collection ? "解析完成，已展开选集" : "解析完成", "success");
+    }
+    if (errors.length) {
+      showError(errors.join("\n"), errors.some((e) => e.includes("Cookie")));
+    }
+    const pending = state.queue.filter((q) => q.status === "pending");
+    if (!pending.length && successCount > 0) {
+      // Clear the textarea once everything parsed; keep chips as history for this batch.
+      $("#urlInput").value = "";
+    }
+  }
+
+  function shortUrl(url) {
+    try {
+      const u = new URL(url);
+      return `${u.hostname.replace(/^www\./, "")}${u.pathname.length > 1 ? u.pathname.slice(0, 24) : ""}`;
+    } catch (_) { return url.slice(0, 36); }
+  }
+
+  function appendParsed(data) {
+    const groupKey = String(data.url || data.input_url || data.title || "single");
+    const incoming = (data.items || []).map((it) => ({
+      ...it,
+      inputUrl: data.input_url,
+      groupTitle: data.title,
+      groupKey,
+      groupPlatform: data.platform,
+      groupSource: data.source,
+    }));
+    if (!incoming.length) return;
+    const knownGroupKeys = new Set((state.parsed ? state.parsed.items.map((it) => it.groupKey) : []));
+    const isNewGroup = !knownGroupKeys.has(groupKey);
+    const wasMultiGroup = knownGroupKeys.size > 1;
+    if (!state.parsed) {
+      state.parsed = {
+        title: data.title,
+        platform: data.platform,
+        source: data.source,
+        collection: Boolean(data.collection),
+        items: [],
+        related: data.related_collection || null,
+        warnings: [...(data.warnings || [])],
+        cover: incoming[0].cover || null,
+        requires_login: Boolean(data.requires_login),
+      };
+      state.selection.clear();
+      state.mergeMode = false;
+      applyMergeMode(false, false);
+    } else {
+      if (state.parsed.related || data.collection) state.parsed.related = null;
+      (data.warnings || []).forEach((w) => { if (!state.parsed.warnings.includes(w)) state.parsed.warnings.push(w); });
+    }
+    const existingTokens = new Set(state.parsed.items.map((it) => it.token));
+    incoming.forEach((it) => {
+      if (existingTokens.has(it.token)) return;
+      state.parsed.items.push(it);
+      state.selection.add(it.token);
+    });
+    const groups = computeGroups(state.parsed);
+    if (isNewGroup && groups.length > 1) {
+      // 新解析的剧默认折叠，页面先保持紧凑的总览；点组头即可展开或一键勾选整部剧。
+      state.collapsed.add(groupKey);
+    }
+    if (groups.length > 1) {
+      state.parsed.collection = true;
+      const firstTitle = groups[0].title || state.parsed.title || "已解析内容";
+      state.parsed.title = `${firstTitle} 等 ${groups.length} 部剧`;
+      state.parsed.platform = incoming[0].platform || state.parsed.platform;
+    } else {
+      state.parsed.title = groups[0].title || state.parsed.title;
+      state.parsed.platform = incoming[0].platform || state.parsed.platform;
+      state.collapsed.clear();
+    }
+    renderResult();
+    const area = $("#resultArea");
+    if (area.hidden) {
+      area.hidden = false;
+      $("#tipsStrip").hidden = true;
+      requestAnimationFrame(() => area.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+    }
+    updateNavCounts();
+  }
+
+  function showError(message, withSettings = false) {
+    const box = $("#parseError");
+    box.innerHTML = "";
+    const text = el("div", "", message);
+    text.style.whiteSpace = "pre-line";
+    box.appendChild(text);
+    if (withSettings) {
+      const btn = el("button", "link-btn", "打开解析设置");
+      btn.type = "button";
+      btn.style.flex = "none";
+      btn.addEventListener("click", openSettings);
+      box.appendChild(btn);
+    }
+    box.hidden = false;
+  }
+
+  function hideError() { $("#parseError").hidden = true; }
+
+  /* ------------------------------ Result rendering ------------------------------ */
+  function applyMergeMode(on, render = true) {
+    state.mergeMode = Boolean(on);
+    $$("#mergeSwitch button").forEach((btn) => btn.classList.toggle("is-active", (btn.dataset.merge === "on") === state.mergeMode));
+    $("#mergeBar").hidden = !state.mergeMode;
+    if (render) renderResult();
+  }
+
+  function renderResult() {
+    const parsed = state.parsed;
+    const area = $("#resultArea");
+    if (!parsed) { area.hidden = true; $("#tipsStrip").hidden = false; return; }
+    area.hidden = false;
+    $("#tipsStrip").hidden = true;
+
+    // Header
+    const isMulti = parsed.items.length > 1;
+    const groups = computeGroups(parsed);
+    const multiGroup = groups.length > 1;
+    const platforms = new Set(groups.map((g) => g.platform).filter(Boolean));
+    $("#resultPlatform").textContent = multiGroup
+      ? (platforms.size > 1 ? "多平台 · 多部剧" : (groups[0].platform || "多部剧"))
+      : (parsed.platform || "videodl");
+    $("#resultSource").textContent = multiGroup
+      ? (groups.length ? `${groups.length} 个解析结果` : "")
+      : (parsed.source || "");
+    $("#resultTitle").textContent = parsed.title || (isMulti ? "已解析视频" : parsed.items[0].title);
+    $("#resultTitle").title = $("#resultTitle").textContent;
+    const totalDuration = parsed.items.reduce((acc, it) => acc + (Number(it.duration) || 0), 0);
+    const collectionCount = groups.length;
+    const summaryTail = `${totalDuration > 0 ? " · 总时长约 " + formatDuration(totalDuration) : ""}${collectionCount > 1 ? ` · 来自 ${collectionCount} 部剧 / ${collectionCount} 个链接` : ""}`;
+    $("#resultSummary").textContent = multiGroup
+      ? `多剧解析 · 共 ${collectionCount} 部剧 / ${parsed.items.length} 集${summaryTail}`
+      : isMulti
+        ? `${parsed.collection ? "合集 / 批量结果" : "解析结果"} · 共 ${parsed.items.length} 个视频${summaryTail}`
+        : `单个视频${parsed.items[0].duration ? " · 时长 " + formatDuration(parsed.items[0].duration) : ""} · 来源 ${parsed.items[0].source || parsed.source || "videodl"}`;
+
+    const cover = $("#resultCover");
+    cover.innerHTML = "";
+    if (parsed.cover) {
+      const img = document.createElement("img");
+      img.src = parsed.cover;
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => { cover.innerHTML = ICONS.play; });
+      cover.appendChild(img);
+    } else {
+      cover.innerHTML = ICONS.play;
+    }
+
+    const warn = $("#resultWarning");
+    if (parsed.warnings && parsed.warnings.length) {
+      warn.innerHTML = "";
+      warn.appendChild(el("span", "", parsed.warnings.join(" ")));
+      if ((parsed.warnings || []).some((w) => w.includes("TikTok"))) {
+        const btn = el("button", "link-btn", state.settings.cookies ? "更新 Cookie" : "填写 TikTok Cookie");
+        btn.type = "button";
+        btn.addEventListener("click", openSettings);
+        warn.appendChild(btn);
+      }
+      warn.hidden = false;
+    } else {
+      warn.hidden = true;
+    }
+
+    const callout = $("#collectionCallout");
+    if (parsed.related && !isMulti) {
+      $("#collectionCalloutTitle").textContent = `属于合集「${parsed.related.title}」 · 共 ${parsed.related.count} 集`;
+      $("#collectionCalloutText").textContent = "当前只解析了这一个视频。展开合集后可以全选批量下载，或按顺序合并成一部。";
+      callout.hidden = false;
+      $("#loadCollectionBtn").dataset.url = parsed.related.url;
+    } else {
+      callout.hidden = true;
+    }
+
+    // Grid
+    $("#groupActions").hidden = !multiGroup;
+    $("#groupList").hidden = !multiGroup;
+    $("#videoGrid").hidden = multiGroup;
+    if (multiGroup) {
+      renderGroups(groups);
+    } else {
+      const grid = $("#videoGrid");
+      grid.innerHTML = "";
+      groups[0].items.forEach((item, index) => {
+        grid.appendChild(buildCard(item, index + 1, { showGroupName: false }));
+      });
+    }
+
+    updateSelectionUI();
+    updateNavCounts();
+  }
+
+  function computeGroups(parsed) {
+    const groups = [];
+    const map = new Map();
+    parsed.items.forEach((item) => {
+      const key = item.groupKey || item.inputUrl || "single";
+      let group = map.get(key);
+      if (!group) {
+        group = {
+          key,
+          title: item.groupTitle || item.title,
+          platform: item.groupPlatform || item.platform,
+          source: item.groupSource || item.source,
+          items: [],
+        };
+        map.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+    });
+    return groups;
+  }
+
+  function buildCard(item, episodeIndex, options = {}) {
+    const parsed = state.parsed;
+    const node = $("#tplVideoCard").content.firstElementChild.cloneNode(true);
+    node.dataset.token = item.token;
+    const selected = state.selection.has(item.token);
+    node.classList.toggle("is-selected", selected);
+    node.classList.toggle("is-merged-pick", state.mergeMode);
+    const checkbox = $("input", node);
+    checkbox.checked = selected;
+    checkbox.setAttribute("aria-label", `选择：${item.title}`);
+    const thumb = $(".card-thumb", node);
+    if (item.cover) {
+      const img = document.createElement("img");
+      img.src = item.cover;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.remove());
+      thumb.insertBefore(img, thumb.firstChild);
+    }
+    $(".thumb-index", node).textContent = `EP ${String(episodeIndex).padStart(2, "0")}`;
+    $(".thumb-duration", node).textContent = formatDuration(item.duration);
+    $(".card-title", node).textContent = item.title;
+    const sub = `${item.platform || parsed.platform || "视频"}${item.lazy ? " · 下载时解析" : " · 已解析"}`;
+    $(".card-sub", node).textContent = options.showGroupName && item.groupTitle
+      ? `${item.groupTitle} · ${sub}`
+      : sub;
+    const order = el("span", "thumb-order", "");
+    order.hidden = true;
+    thumb.appendChild(order);
+    node.addEventListener("click", (event) => {
+      event.preventDefault();
+      toggleItem(item.token, node);
+    });
+    node.addEventListener("keydown", (event) => {
+      if (event.key === " " || event.key === "Enter") { event.preventDefault(); toggleItem(item.token, node); }
+    });
+    node.tabIndex = 0;
+    node.setAttribute("role", "checkbox");
+    node.setAttribute("aria-checked", selected ? "true" : "false");
+    return node;
+  }
+
+  function renderGroups(groups) {
+    const list = $("#groupList");
+    list.innerHTML = "";
+    groups.forEach((group, groupIndex) => {
+      const collapsed = state.collapsed.has(group.key);
+      const section = el("section", "drama-group");
+      section.dataset.groupKey = group.key;
+      section.classList.toggle("is-collapsed", collapsed);
+
+      const head = el("div", "drama-head");
+
+      const toggle = el("button", "drama-toggle");
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      const chevron = el("span", "drama-chevron");
+      chevron.innerHTML = ICONS.chevron;
+      const titleWrap = el("span", "drama-title-wrap");
+      const title = el("span", "drama-title", group.title || `第 ${groupIndex + 1} 部剧`);
+      title.title = group.title || "";
+      const meta = el("span", "drama-meta");
+      const count = el("span", "drama-count", `${group.items.length} 集`);
+      const selected = el("span", "drama-selected", "");
+      meta.append(count, selected);
+      titleWrap.append(title, meta);
+      toggle.append(chevron, titleWrap);
+      toggle.addEventListener("click", () => toggleGroup(group.key, section));
+
+      const check = el("label", "check-all drama-check");
+      check.title = "勾选或取消这部短剧的全部剧集";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.setAttribute("aria-label", `选择整部剧：${group.title || ""}`);
+      const custom = el("span", "custom-check");
+      const label = el("span", "", "选这部剧");
+      check.append(input, custom, label);
+      input.addEventListener("change", (event) => {
+        event.stopPropagation();
+        setGroupSelection(group, input.checked);
+      });
+      check.addEventListener("click", (event) => event.stopPropagation());
+
+      head.append(toggle, check);
+
+      const body = el("div", "drama-body");
+      const grid = el("div", "video-grid");
+      group.items.forEach((item, index) => {
+        grid.appendChild(buildCard(item, index + 1, { showGroupName: false }));
+      });
+      body.appendChild(grid);
+
+      section.append(head, body);
+      list.appendChild(section);
+    });
+  }
+
+  function toggleGroup(key, section) {
+    const collapsed = !state.collapsed.has(key);
+    if (collapsed) state.collapsed.add(key);
+    else state.collapsed.delete(key);
+    section.classList.toggle("is-collapsed", collapsed);
+    const toggle = $(".drama-toggle", section);
+    if (toggle) toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    updateSelectionUI();
+  }
+
+  function setGroupSelection(group, on) {
+    group.items.forEach((item) => {
+      if (on) state.selection.add(item.token);
+      else state.selection.delete(item.token);
+    });
+    updateSelectionUI();
+  }
+
+  function setAllGroupsCollapsed(collapsed) {
+    const groups = state.parsed ? computeGroups(state.parsed) : [];
+    if (collapsed) groups.forEach((g) => state.collapsed.add(g.key));
+    else state.collapsed.clear();
+    $$(".drama-group", $("#groupList")).forEach((section) => {
+      section.classList.toggle("is-collapsed", collapsed);
+      const toggle = $(".drama-toggle", section);
+      if (toggle) toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+    updateSelectionUI();
+  }
+
+  function toggleItem(token, card) {
+    if (state.selection.has(token)) state.selection.delete(token);
+    else state.selection.add(token);
+    updateSelectionUI(card);
+  }
+
+  function updateSelectionUI() {
+    const parsed = state.parsed;
+    if (!parsed) return;
+    const items = parsed.items;
+    const groups = computeGroups(parsed);
+    const multiGroup = groups.length > 1;
+    const selectedItems = items.filter((it) => state.selection.has(it.token));
+    const all = items.length > 0 && selectedItems.length === items.length;
+    const some = selectedItems.length > 0 && selectedItems.length < items.length;
+    const selectAll = $("#selectAll");
+    selectAll.checked = all;
+    selectAll.indeterminate = some;
+    $("#selectAllLabel").textContent = selectAll.indeterminate
+      ? "部分已选"
+      : (multiGroup ? "全选所有剧" : "全选");
+    $("#selectionSummary").textContent = multiGroup
+      ? `已选 ${selectedItems.length} / ${items.length} 集 · ${countSelectedGroups(groups)} / ${groups.length} 部剧`
+      : `已选 ${selectedItems.length} / ${items.length} 项`;
+
+    // Cards
+    $$(".video-card").forEach((card) => {
+      const token = card.dataset.token;
+      const selected = state.selection.has(token);
+      card.classList.toggle("is-selected", selected);
+      const box = $("input", card);
+      if (box.checked !== selected) box.checked = selected;
+      card.setAttribute("aria-checked", selected ? "true" : "false");
+      if (state.mergeMode) {
+        card.classList.add("is-merged-pick");
+        const order = $(".thumb-order", card);
+        const pos = selectedItems.findIndex((it) => it.token === token);
+        order.hidden = pos === -1;
+        order.textContent = String(pos + 1);
+      } else {
+        card.classList.remove("is-merged-pick");
+        $(".thumb-order", card).hidden = true;
+      }
+    });
+
+    // Drama group headers
+    $$(".drama-group", $("#groupList")).forEach((section) => {
+      const group = groups.find((g) => g.key === section.dataset.groupKey);
+      if (!group) return;
+      const picked = group.items.filter((it) => state.selection.has(it.token)).length;
+      const total = group.items.length;
+      const input = $("input", $(".drama-check", section));
+      if (input) {
+        input.checked = total > 0 && picked === total;
+        input.indeterminate = picked > 0 && picked < total;
+      }
+      const info = $(".drama-selected", section);
+      if (info) {
+        info.textContent = picked === total && total > 0
+          ? `已全选 ${total} 集`
+          : picked > 0
+            ? `已选 ${picked} / ${total} 集`
+            : `${total} 集未选`;
+        info.classList.toggle("is-on", picked > 0);
+      }
+      section.classList.toggle("is-full-selected", total > 0 && picked === total);
+    });
+
+    // Action bar
+    const count = selectedItems.length;
+    const totalDuration = selectedItems.reduce((acc, it) => acc + (Number(it.duration) || 0), 0);
+    const merge = state.mergeMode;
+    const submitBtn = $("#submitBtn");
+    const submitLabel = $("#submitLabel");
+    const pickedGroups = countSelectedGroups(groups);
+    if (merge) {
+      $("#actionCount").textContent = multiGroup
+        ? `已选 ${count} 集 · 跨 ${pickedGroups} 部剧合并为 1 部`
+        : `已选 ${count} 个片段 · 合并为 1 部`;
+      $("#actionNote").textContent = count >= 2
+        ? `${multiGroup ? "按剧集顺序和编号拼接不同剧会连成一段 · " : ""}按编号顺序拼接${totalDuration > 0 ? " · 预计总时长 " + formatDuration(totalDuration) : ""} · 输出 1 个 MP4`
+        : "至少再选 1 个片段才能合并";
+      submitLabel.textContent = count >= 2 ? `合并并下载 · ${count} 集` : "请选择至少 2 集";
+      submitBtn.disabled = count < 2 || state.submitting;
+    } else {
+      $("#actionCount").textContent = multiGroup
+        ? `已选 ${count} 集 · 来自 ${pickedGroups} 部剧`
+        : `已选 ${count} 个片段`;
+      $("#actionNote").textContent = count > 1
+        ? `将分别保存为 ${count} 个独立文件${totalDuration > 0 ? " · 总时长约 " + formatDuration(totalDuration) : ""}，完成后可一键打包`
+        : "将单独保存到视频库";
+      submitLabel.textContent = count > 0 ? `下载所选 · ${count} 项` : "请选择视频";
+      submitBtn.disabled = count < 1 || state.submitting;
+    }
+    $("#mergeBarText").textContent = merge
+      ? (multiGroup && pickedGroups > 1
+        ? `已勾选 ${pickedGroups} 部剧的 ${count} 集：这些剧集会按你选择的顺序首尾连成 1 个文件。只想合并一部剧时，可先取消其他剧的勾选。`
+        : count >= 2
+          ? `将按上方编号顺序首尾拼接 ${count} 个片段，输出 1 个 MP4 文件。视频参数一致时无损拼接，不一致时自动统一画面与声音后重编码。`
+          : "请在上方勾选至少 2 个片段。编号即最终拼接顺序，取消勾选会重新编号。")
+      : "将按所选顺序首尾拼接，输出 1 个 MP4 文件。格式一致时无损拼接，不一致时自动重编码统一画面。";
+    updateNavCounts();
+  }
+
+  function countSelectedGroups(groups) {
+    return groups.filter((g) => g.items.some((it) => state.selection.has(it.token))).length;
+  }
+
+  function updateNavCounts() {
+    const itemCount = state.parsed ? state.parsed.items.length : 0;
+    const navItem = $("#navItemCount");
+    navItem.hidden = itemCount === 0;
+    navItem.textContent = String(itemCount);
+    const activeJobs = state.jobs.filter((j) => ["queued", "running", "cancelling"].includes(j.status)).length;
+    const navTask = $("#navTaskCount");
+    navTask.hidden = activeJobs === 0;
+    navTask.textContent = String(activeJobs);
+    const navFile = $("#navFileCount");
+    navFile.hidden = state.files.length === 0;
+    navFile.textContent = state.files.length > 99 ? "99+" : String(state.files.length);
+  }
+
+  function clearResult() {
+    state.parsed = null;
+    state.selection.clear();
+    state.collapsed.clear();
+    $("#groupList").innerHTML = "";
+    state.queue = state.queue.filter((q) => q.status === "pending");
+    state.mergeMode = false;
+    $("#urlInput").value = "";
+    renderQueue();
+    applyMergeMode(false, false);
+    hideError();
+    renderResult();
+    updateNavCounts();
+  }
+
+  /* ------------------------------ Submit job ------------------------------ */
+  async function submitJob() {
+    if (!state.parsed || state.submitting) return;
+    const selected = state.parsed.items.filter((it) => state.selection.has(it.token));
+    if (!selected.length) { toast("请先选择至少一个视频", "error"); return; }
+    if (state.mergeMode && selected.length < 2) { toast("合并下载至少需要选择 2 个视频", "error"); return; }
+    if (selected.some((it) => it.source === "TikTokShortDramaClient") && !state.settings.cookies) {
+      toast("TikTok 短剧播放需要登录，请先填写已登录 TikTok 的浏览器 Cookie", "error");
+      openSettings();
+      return;
+    }
+    const payload = {
+      mode: state.mergeMode ? "merge" : "download",
+      title: state.mergeMode ? state.parsed.title : (selected.length === 1 ? selected[0].title : state.parsed.title),
+      options: options(),
+      items: selected.map((it) => ({
+        token: it.token,
+        title: it.title,
+        source: it.source,
+        page_url: it.page_url,
+        duration: it.duration,
+        cover: it.cover,
+        lazy: it.lazy,
+      })),
+    };
+    state.submitting = true;
+    updateSelectionUI();
+    try {
+      const data = await api("/api/jobs", { method: "POST", body: payload });
+      toast(payload.mode === "merge" ? `合并任务已创建（${selected.length} 集）` : `下载任务已创建（${selected.length} 项）`, "success");
+      clearResult();
+      switchView("tasks");
+      if (data.job) upsertJob(data.job, true);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      state.submitting = false;
+      if (state.parsed) updateSelectionUI();
+    }
+  }
+
+  /* ------------------------------ Jobs ------------------------------ */
+  const STATUS_LABELS = {
+    queued: "排队中",
+    running: "进行中",
+    cancelling: "正在取消",
+    completed: "已完成",
+    partial: "部分完成",
+    failed: "失败",
+    cancelled: "已取消",
+  };
+
+  async function loadJobs(showToast = false) {
+    try {
+      const data = await api("/api/jobs?limit=40");
+      state.jobs = data.jobs || [];
+      renderJobs();
+      updateNavCounts();
+      if (showToast) toast("任务列表已刷新", "success");
+    } catch (err) {
+      if (showToast) toast(err.message, "error");
+    }
+  }
+
+  function jobSignature(job) {
+    return JSON.stringify([
+      job.status, job.progress, job.message, job.stage, job.error, job.done_items, job.output_file_id,
+      (job.items || []).map((it) => [it.status, Math.round((it.progress || 0) * 20), it.message]),
+      (job.files || []).map((f) => f.id),
+    ]);
+  }
+
+  function scheduleJobRender() {
+    if (state.jobRenderTimer) return;
+    state.jobRenderTimer = setTimeout(() => {
+      state.jobRenderTimer = null;
+      renderJobs();
+    }, 120);
+  }
+
+  function renderJobs() {
+    const list = $("#jobsList");
+    const jobs = state.jobs;
+    $("#jobsEmpty").hidden = jobs.length > 0;
+    $("#taskStats").innerHTML = "";
+    const active = jobs.filter((j) => ["queued", "running", "cancelling"].includes(j.status)).length;
+    const done = jobs.filter((j) => ["completed", "partial"].includes(j.status)).length;
+    const failed = jobs.filter((j) => ["failed", "cancelled"].includes(j.status)).length;
+    [["进行中", active], ["已完成", done], ["失败 / 取消", failed]].forEach(([label, value]) => {
+      const box = el("div", "stat-box");
+      box.appendChild(el("strong", "", String(value)));
+      box.appendChild(el("span", "", label));
+      $("#taskStats").appendChild(box);
+    });
+
+    // Replace only when structure changed meaningfully; otherwise update in place to avoid flicker.
+    const sig = jobs.map((j) => `${j.id}:${jobSignature(j)}`).join("|");
+    if (state.renderSig.jobs === sig && list.childElementCount === jobs.length) return;
+    state.renderSig.jobs = sig;
+    list.innerHTML = "";
+    jobs.forEach((job) => list.appendChild(buildJobCard(job)));
+  }
+
+  function buildJobCard(job) {
+    const card = el("article", `job-card st-${job.status}`);
+    card.dataset.id = job.id;
+    card.dataset.type = job.type;
+
+    const main = el("div", "job-main");
+    const top = el("div", "job-top");
+    const titleWrap = el("div", "job-title-wrap");
+    const typeIcon = el("span", `job-type${job.type === "merge" ? " merge" : ""}`);
+    typeIcon.innerHTML = job.type === "merge" ? ICONS.layer : ICONS.download;
+    titleWrap.appendChild(typeIcon);
+    const titleText = el("div", "");
+    titleText.style.minWidth = "0";
+    titleText.appendChild(el("h3", "job-title", job.title));
+    const items = job.items || [];
+    const metaParts = [
+      job.type === "merge" ? `合并下载 · ${job.total_items} 集` : `批量下载 · ${job.total_items} 项`,
+      formatTime(job.created_at),
+      job.options_summary || "",
+    ].filter(Boolean);
+    titleText.appendChild(el("p", "job-sub", metaParts.join(" · ")));
+    titleWrap.appendChild(titleText);
+    top.appendChild(titleWrap);
+
+    const side = el("div", "job-side");
+    side.appendChild(el("span", `status-badge st-${job.status}`, STATUS_LABELS[job.status] || job.status));
+    card.dataset.sig = jobSignature(job);
+    if (["queued", "running"].includes(job.status)) {
+      const cancel = el("button", "btn ghost small", "取消");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => cancelJob(job.id));
+      side.appendChild(cancel);
+    }
+    top.appendChild(side);
+    main.appendChild(top);
+
+    // Progress
+    const progRow = el("div", "job-progress-row");
+    const track = el("div", "job-progress-track");
+    const fill = el("div", "job-progress-fill");
+    fill.style.width = `${Math.max(0, Math.min(100, Number(job.progress) || 0))}%`;
+    track.appendChild(fill);
+    progRow.appendChild(track);
+    const progMeta = el("div", "job-progress-meta");
+    progMeta.appendChild(el("span", "job-message", job.message || job.stage || "等待开始"));
+    progMeta.appendChild(el("span", "job-percent", `${Math.round(Number(job.progress) || 0)}%`));
+    progRow.appendChild(progMeta);
+    main.appendChild(progRow);
+
+    if (job.error && ["failed", "partial", "completed"].includes(job.status) && job.error) {
+      main.appendChild(el("div", "job-error", job.error));
+    }
+
+    // Per-item progress for active / failed / partial jobs
+    const showParts = job.status === "running" || job.status === "partial" || (job.status === "failed" && items.some((it) => it.status !== "queued")) || (job.status === "cancelled");
+    if (items.length > 1 && showParts) {
+      const parts = el("div", "job-parts");
+      items.forEach((it, idx) => {
+        const row = el("div", `job-part is-${it.status}`);
+        row.appendChild(el("span", "job-part-dot"));
+        row.appendChild(el("span", "job-part-title", `${String(idx + 1).padStart(2, "0")} · ${it.title}`));
+        const msg = it.status === "failed" ? (it.error || it.message || "失败") : it.status === "completed" ? "已完成" : it.status === "running" ? (it.message || "进行中") : it.status === "cancelled" ? "已取消" : "等待中";
+        row.appendChild(el("span", "job-part-msg", msg));
+        row.title = it.error || it.message || it.title;
+        parts.appendChild(row);
+      });
+      main.appendChild(parts);
+    }
+    card.appendChild(main);
+
+    // Actions / files
+    const files = (job.files || []).filter((f) => f.kind === "video" || f.kind === "merged");
+    const hasActions = files.length > 0 || ["completed", "partial"].includes(job.status);
+    if (hasActions) {
+      const bar = el("div", "job-actions");
+      const fileWrap = el("div", "job-files");
+      files.slice(0, 3).forEach((f) => {
+        const link = el("a", "job-file-link");
+        link.href = f.download_url;
+        link.title = `${f.name} · ${formatBytes(f.size)}`;
+        link.innerHTML = ICONS.file;
+        link.appendChild(el("span", "", f.name));
+        fileWrap.appendChild(link);
+      });
+      if (files.length > 3) {
+        fileWrap.appendChild(el("span", "job-file-link", `+${files.length - 3} 个文件`));
+      }
+      bar.appendChild(fileWrap);
+
+      const btns = el("div", "job-action-btns");
+      if (job.type === "merge" && job.output_file_id) {
+        const out = files.find((f) => f.id === job.output_file_id);
+        if (out) {
+          const play = el("button", "btn secondary small", "预览");
+          play.type = "button";
+          play.addEventListener("click", () => openPlayer(out));
+          btns.appendChild(play);
+          const dl = el("a", "btn primary small");
+          dl.href = out.download_url;
+          dl.innerHTML = `${ICONS.download}<span>保存合并视频</span>`;
+          btns.appendChild(dl);
+        }
+      }
+      if (files.length > 1) {
+        const zip = el("a", "btn secondary small");
+        zip.href = `/api/jobs/${job.id}/archive`;
+        zip.innerHTML = `${ICONS.pack}<span>打包下载</span>`;
+        btns.appendChild(zip);
+      } else if (job.type !== "merge" && files.length === 1) {
+        const dl = el("a", "btn primary small");
+        dl.href = files[0].download_url;
+        dl.innerHTML = `${ICONS.download}<span>保存视频</span>`;
+        btns.appendChild(dl);
+      }
+      bar.appendChild(btns);
+      card.appendChild(bar);
+    }
+    return card;
+  }
+
+  function upsertJob(job, force = false) {
+    const index = state.jobs.findIndex((j) => j.id === job.id);
+    if (index === -1) state.jobs.unshift(job);
+    else state.jobs[index] = job;
+    if (force) state.renderSig.jobs = "";
+    scheduleJobRender();
+    updateNavCounts();
+  }
+
+  async function pollActive(pollTimerRef) {
+    const activeJobIds = state.jobs.filter((j) => ["queued", "running", "cancelling"].includes(j.status)).map((j) => j.id);
+    if (activeJobIds.length === 0) return;
+    // Only refresh active jobs; the full list refreshes on navigation and on completion transitions.
+    const results = await Promise.allSettled(activeJobIds.map((id) => api(`/api/jobs/${id}`)));
+    results.forEach((res) => {
+      if (res.status === "fulfilled" && res.value.job) upsertJob(res.value.job);
+    });
+  }
+
+  async function cancelJob(jobId) {
+    try {
+      const data = await api(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+      if (data.job) upsertJob(data.job, true);
+      toast("已请求取消任务");
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async () => {
+      if (document.hidden) return;
+      if (state.view === "tasks") await pollActiveJobsView();
+      else {
+        const active = state.jobs.some((j) => ["queued", "running", "cancelling"].includes(j.status));
+        if (active) await pollActiveJobsView();
+      }
+      updateNavCounts();
+    }, 1200);
+  }
+
+  let pollingNow = false;
+  async function pollActiveJobsView() {
+    if (pollingNow) return;
+    pollingNow = true;
+    try {
+      const results = await Promise.allSettled(
+        state.jobs.filter((j) => ["queued", "running", "cancelling"].includes(j.status)).map((j) => api(`/api/jobs/${j.id}`))
+      );
+      let anyFinished = false;
+      results.forEach((res) => {
+        if (res.status !== "fulfilled" || !res.value.job) return;
+        const incoming = res.value.job;
+        const old = state.jobs.find((j) => j.id === incoming.id);
+        if (old && ["queued", "running", "cancelling"].includes(old.status) && !["queued", "running", "cancelling"].includes(incoming.status)) {
+          anyFinished = true;
+          const tone = incoming.status === "completed" ? "success" : (incoming.status === "failed" ? "error" : "info");
+          toast(`${incoming.type === "merge" ? "合并任务" : "下载任务"}${incoming.status === "completed" ? "已完成" : incoming.status === "failed" ? "失败" : "已结束"}：${incoming.title}`, tone);
+        }
+        upsertJob(incoming);
+      });
+      if (anyFinished) {
+        await loadJobs();
+        if (state.view === "library") await loadFiles();
+      }
+    } finally {
+      pollingNow = false;
+    }
+  }
+
+  /* ------------------------------ Library ------------------------------ */
+  async function loadFiles(showToast = false) {
+    try {
+      const data = await api("/api/files?limit=300");
+      state.files = data.files || [];
+      const valid = new Set(state.files.map((f) => f.id));
+      state.libSelection = new Set([...state.libSelection].filter((id) => valid.has(id)));
+      renderFiles();
+      updateNavCounts();
+      if (showToast) toast("视频库已刷新", "success");
+    } catch (err) {
+      if (showToast) toast(err.message, "error");
+    }
+  }
+
+  function renderFiles() {
+    const grid = $("#libraryGrid");
+    const files = state.files;
+    $("#libraryEmpty").hidden = files.length > 0;
+    $("#libraryToolbar").hidden = files.length === 0;
+
+    const totalSize = files.reduce((acc, f) => acc + (Number(f.size) || 0), 0);
+    const mergedCount = files.filter((f) => f.kind === "merged").length;
+    $("#libraryStats").innerHTML = "";
+    [["全部文件", files.length], ["合并成片", mergedCount], ["占用空间", formatBytes(totalSize)]].forEach(([label, value]) => {
+      const box = el("div", "stat-box");
+      box.appendChild(el("strong", "", String(value)));
+      box.appendChild(el("span", "", label));
+      $("#libraryStats").appendChild(box);
+    });
+
+    grid.innerHTML = "";
+    files.forEach((file) => grid.appendChild(buildLibraryCard(file)));
+    updateLibrarySelectionUI();
+  }
+
+  function buildLibraryCard(file) {
+    const card = el("article", "library-card");
+    card.dataset.id = file.id;
+    const selected = state.libSelection.has(file.id);
+
+    const thumb = el("button", "library-thumb");
+    thumb.type = "button";
+    thumb.title = "预览播放";
+    if (file.cover) {
+      const img = document.createElement("img");
+      img.src = file.cover;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.remove());
+      thumb.appendChild(img);
+    }
+    thumb.appendChild(el("span", `lib-kind${file.kind === "merged" ? " merged" : ""}`, file.kind === "merged" ? "合集成片" : "单集视频"));
+    if (file.duration) thumb.appendChild(el("span", "lib-duration", formatDuration(file.duration)));
+    const overlay = el("span", "play-overlay");
+    const circle = el("span");
+    circle.innerHTML = ICONS.play;
+    overlay.appendChild(circle);
+    thumb.appendChild(overlay);
+    thumb.addEventListener("click", () => openPlayer(file));
+
+    const check = el("label", "lib-check");
+    check.title = "选择用于打包或删除";
+    check.addEventListener("click", (event) => event.stopPropagation());
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = selected;
+    box.setAttribute("aria-label", `选择文件：${file.name}`);
+    box.addEventListener("change", () => {
+      if (box.checked) state.libSelection.add(file.id);
+      else state.libSelection.delete(file.id);
+      updateLibrarySelectionUI();
+    });
+    check.appendChild(box);
+    check.appendChild(el("span", "custom-check"));
+    thumb.appendChild(check);
+    card.appendChild(thumb);
+
+    const body = el("div", "library-body");
+    body.appendChild(el("h4", "", file.title || file.name));
+    const meta = el("div", "lib-meta");
+    const parts = [formatBytes(file.size)];
+    if (file.width && file.height) parts.push(`${file.width}×${file.height}`);
+    parts.push(formatTime(file.created_at));
+    parts.forEach((p, i) => {
+      if (i > 0) meta.appendChild(el("i", "", "·"));
+      meta.appendChild(el("span", "", p));
+    });
+    body.appendChild(meta);
+    card.appendChild(body);
+
+    const actions = el("div", "library-actions");
+    const dl = el("a", "btn secondary");
+    dl.href = file.download_url;
+    dl.innerHTML = `${ICONS.download}<span>保存到电脑</span>`;
+    actions.appendChild(dl);
+    const del = el("button", "icon-btn");
+    del.type = "button";
+    del.title = "删除文件";
+    del.setAttribute("aria-label", "删除文件");
+    del.innerHTML = ICONS.trash;
+    del.addEventListener("click", () => deleteFile(file));
+    actions.appendChild(del);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function updateLibrarySelectionUI() {
+    const count = state.libSelection.size;
+    const total = state.files.length;
+    const all = total > 0 && count === total;
+    const some = count > 0 && count < total;
+    const selectAll = $("#libSelectAll");
+    selectAll.checked = all;
+    selectAll.indeterminate = some;
+    $("#libSelectionSummary").textContent = `已选 ${count} / ${total} 项`;
+    $("#libDownloadZip").disabled = count === 0;
+    $("#libDeleteSelected").disabled = count === 0;
+    $$(".library-card", $("#libraryGrid")).forEach((card) => {
+      const checked = state.libSelection.has(card.dataset.id);
+      const box = $("input[type=checkbox]", card);
+      if (box) box.checked = checked;
+      card.style.borderColor = checked ? "var(--green)" : "";
+      card.style.boxShadow = checked ? "0 0 0 3px rgba(31,111,92,.08), var(--shadow-s)" : "";
+    });
+  }
+
+  async function deleteFile(file) {
+    if (!window.confirm(`确定删除「${file.name}」吗？\n文件会从电脑磁盘中移除，无法恢复。`)) return;
+    try {
+      await api(`/api/files/${file.id}`, { method: "DELETE" });
+      state.libSelection.delete(file.id);
+      await loadFiles();
+      toast("文件已删除");
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function deleteSelectedFiles() {
+    const ids = [...state.libSelection];
+    if (!ids.length) return;
+    if (!window.confirm(`确定删除选中的 ${ids.length} 个文件吗？\n文件会从电脑磁盘中移除，无法恢复。`)) return;
+    let removed = 0;
+    const errors = [];
+    for (const id of ids) {
+      try {
+        await api(`/api/files/${id}`, { method: "DELETE" });
+        state.libSelection.delete(id);
+        removed += 1;
+      } catch (err) { errors.push(err.message); }
+    }
+    await loadFiles();
+    if (removed) toast(`已删除 ${removed} 个文件`);
+    if (errors.length) toast(errors[0], "error");
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  async function downloadSelectedZip() {
+    const ids = [...state.libSelection];
+    if (!ids.length) return;
+    const btn = $("#libDownloadZip");
+    const old = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "正在打包…";
+    try {
+      const resp = await fetch("/api/files/archive", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      if (!resp.ok) {
+        let message = `打包失败（${resp.status}）`;
+        try { const data = await resp.json(); if (data.error) message = data.error; } catch (_) { /* ignore */ }
+        throw new Error(message);
+      }
+      const blob = await resp.blob();
+      triggerBlobDownload(blob, `ReelPorter-素材-${new Date().toISOString().slice(0, 10)}.zip`);
+      toast("压缩包已生成，浏览器开始下载", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.innerHTML = old;
+      updateLibrarySelectionUI();
+    }
+  }
+
+  /* ------------------------------ Player ------------------------------ */
+  function openPlayer(file) {
+    const modal = $("#playerModal");
+    const video = $("#playerVideo");
+    $("#playerTitle").textContent = file.title || file.name;
+    const metaParts = [formatDuration(file.duration), formatBytes(file.size)];
+    if (file.width && file.height) metaParts.splice(1, 0, `${file.width}×${file.height}`);
+    $("#playerMeta").textContent = metaParts.filter(Boolean).join(" · ");
+    const dl = $("#playerDownload");
+    dl.href = file.download_url;
+    dl.setAttribute("download", file.name || "");
+    video.src = `/api/files/${file.id}/stream`;
+    modal.hidden = false;
+    document.body.style.overflow = "hidden";
+    video.play().catch(() => { /* autoplay may be blocked; user can press play */ });
+  }
+
+  function closePlayer() {
+    const video = $("#playerVideo");
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    $("#playerModal").hidden = true;
+    document.body.style.overflow = "";
+  }
+
+  /* ------------------------------ Events ------------------------------ */
+  function bindEvents() {
+    $$(".nav-btn").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+    $$("[data-go]").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.go)));
+
+    $("#urlInput").addEventListener("input", () => { refreshQueueFromInput(); });
+    $("#urlInput").addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); startParse(); }
+    });
+    $("#parseBtn").addEventListener("click", startParse);
+    $("#pasteClipboard").addEventListener("click", async () => {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (!text || !text.trim()) { toast("剪贴板里没有文字内容", "error"); return; }
+        const input = $("#urlInput");
+        input.value = input.value.trim() ? `${input.value.trim()}\n${text.trim()}` : text.trim();
+        refreshQueueFromInput();
+        input.focus();
+        const n = extractUrls(text).length;
+        toast(n ? `已粘贴 ${n} 条链接` : "已粘贴内容");
+      } catch (_) {
+        toast("浏览器未授权读取剪贴板，请在输入框里按 Ctrl+V 粘贴", "error");
+        $("#urlInput").focus();
+      }
+    });
+
+    $("#clearResult").addEventListener("click", clearResult);
+    $("#loadCollectionBtn").addEventListener("click", () => {
+      const url = $("#loadCollectionBtn").dataset.url;
+      if (!url) return;
+      const input = $("#urlInput");
+      input.value = url;
+      refreshQueueFromInput();
+      startParse();
+    });
+    $("#selectAll").addEventListener("change", (event) => {
+      if (!state.parsed) return;
+      if (event.target.checked) state.parsed.items.forEach((it) => state.selection.add(it.token));
+      else state.selection.clear();
+      updateSelectionUI();
+    });
+    $("#clearSelection").addEventListener("click", () => {
+      state.selection.clear();
+      updateSelectionUI();
+    });
+    $("#expandAllGroups").addEventListener("click", () => setAllGroupsCollapsed(false));
+    $("#collapseAllGroups").addEventListener("click", () => setAllGroupsCollapsed(true));
+    $$("#mergeSwitch button").forEach((btn) => btn.addEventListener("click", () => applyMergeMode(btn.dataset.merge === "on")));
+    $("#submitBtn").addEventListener("click", submitJob);
+
+    $("#refreshAll").addEventListener("click", async () => {
+      const btn = $("#refreshAll");
+      btn.classList.add("is-spinning");
+      try {
+        await Promise.all([loadHealth(), loadJobs(), loadFiles()]);
+        toast("数据已刷新");
+      } finally {
+        btn.classList.remove("is-spinning");
+      }
+    });
+
+    $("#openSettings").addEventListener("click", openSettings);
+    $("#closeSettings").addEventListener("click", closeSettings);
+    $("#settingsOverlay").addEventListener("click", closeSettings);
+    $("#saveOptions").addEventListener("click", saveSettings);
+    $("#resetOptions").addEventListener("click", () => {
+      state.settings = { source: "", cookies: "", proxy: "" };
+      persistSettings();
+      $("#optSource").value = "";
+      $("#optCookies").value = "";
+      $("#optProxy").value = "";
+      toast("已恢复默认设置");
+    });
+
+    $("#libSelectAll").addEventListener("change", (event) => {
+      if (event.target.checked) state.files.forEach((f) => state.libSelection.add(f.id));
+      else state.libSelection.clear();
+      updateLibrarySelectionUI();
+    });
+    $("#libDownloadZip").addEventListener("click", downloadSelectedZip);
+    $("#libDeleteSelected").addEventListener("click", deleteSelectedFiles);
+
+    $$("[data-close-player]").forEach((node) => node.addEventListener("click", closePlayer));
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (!$("#playerModal").hidden) closePlayer();
+      else if ($("#settingsDrawer").classList.contains("is-open")) closeSettings();
+    });
+  }
+
+  async function init() {
+    loadSettings();
+    bindEvents();
+    // Browsers may restore textarea contents on refresh; pick those links back up.
+    refreshQueueFromInput();
+    await loadHealth();
+    await Promise.all([loadJobs(), loadFiles()]);
+    updateNavCounts();
+    startPolling();
+  }
+
+  init();
+})();

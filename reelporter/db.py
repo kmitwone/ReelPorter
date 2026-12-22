@@ -1,0 +1,370 @@
+"""SQLite persistence for jobs, job items and downloadable files."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from . import config
+
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = False
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(config.DB_PATH), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+@contextmanager
+def _session() -> Iterator[sqlite3.Connection]:
+    conn = _connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    global _INITIALIZED
+    if _INITIALIZED:
+        return
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return
+        config.ensure_directories()
+        # 历史版本留下的任务库文件自动迁移，避免已有任务丢失
+        legacy = getattr(config, "LEGACY_DB_PATH", None)
+        if legacy and not config.DB_PATH.exists() and legacy.exists():
+            try:
+                legacy.rename(config.DB_PATH)
+            except OSError:
+                pass
+        with _session() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress REAL NOT NULL DEFAULT 0,
+                    stage TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL DEFAULT '',
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    done_items INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    options_json TEXT NOT NULL DEFAULT '{}',
+                    output_file_id TEXT,
+                    error TEXT NOT NULL DEFAULT '',
+                    cancel_requested INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS job_items (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    token TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    page_url TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    progress REAL NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '',
+                    file_id TEXT,
+                    error TEXT NOT NULL DEFAULT '',
+                    duration REAL,
+                    cover TEXT,
+                    lazy INTEGER NOT NULL DEFAULT 0,
+                    info_blob BLOB,
+                    UNIQUE(job_id, position)
+                );
+
+                CREATE TABLE IF NOT EXISTS files (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL DEFAULT 'video',
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    duration REAL,
+                    width INTEGER,
+                    height INTEGER,
+                    mime TEXT NOT NULL DEFAULT 'video/mp4',
+                    title TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_items_job ON job_items(job_id, position);
+                CREATE INDEX IF NOT EXISTS idx_files_job ON files(job_id);
+                """
+            )
+        _INITIALIZED = True
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _file_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["download_url"] = f"/api/files/{item['id']}/download"
+    return item
+
+
+def create_job(job_id: str, job_type: str, title: str, options: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    now = _now()
+    with _session() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (id, type, title, status, total_items, created_at, options_json)
+            VALUES (?, ?, ?, 'queued', ?, ?, ?)
+            """,
+            (job_id, job_type, title, len(items), now, _json_dumps(options)),
+        )
+        for position, item in enumerate(items):
+            conn.execute(
+                """
+                INSERT INTO job_items
+                    (id, job_id, position, token, title, source, page_url, status, duration, cover, lazy, info_blob)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+                """,
+                (
+                    item["id"],
+                    job_id,
+                    position,
+                    item.get("token", ""),
+                    item["title"],
+                    item.get("source", ""),
+                    item.get("page_url", ""),
+                    item.get("duration"),
+                    item.get("cover"),
+                    1 if item.get("lazy") else 0,
+                    item.get("info_blob"),
+                ),
+            )
+
+
+def _json_dumps(value: Any) -> str:
+    import json
+
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def update_job(job_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    allowed = {
+        "status",
+        "progress",
+        "stage",
+        "message",
+        "done_items",
+        "started_at",
+        "finished_at",
+        "output_file_id",
+        "error",
+        "cancel_requested",
+        "title",
+    }
+    pairs = [(key, value) for key, value in fields.items() if key in allowed]
+    if not pairs:
+        return
+    sql = "UPDATE jobs SET " + ", ".join(f"{key} = ?" for key, _ in pairs) + " WHERE id = ?"
+    with _session() as conn:
+        conn.execute(sql, [value for _, value in pairs] + [job_id])
+
+
+def update_item(item_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    allowed = {"status", "progress", "message", "file_id", "error"}
+    pairs = [(key, value) for key, value in fields.items() if key in allowed]
+    if not pairs:
+        return
+    sql = "UPDATE job_items SET " + ", ".join(f"{key} = ?" for key, _ in pairs) + " WHERE id = ?"
+    with _session() as conn:
+        conn.execute(sql, [value for _, value in pairs] + [item_id])
+
+
+def add_file(
+    file_id: str,
+    job_id: str,
+    *,
+    kind: str,
+    name: str,
+    path: str,
+    size: int,
+    duration: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    mime: str = "video/mp4",
+    title: str = "",
+) -> None:
+    with _session() as conn:
+        conn.execute(
+            """
+            INSERT INTO files
+                (id, job_id, kind, name, path, size, duration, width, height, mime, title, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (file_id, job_id, kind, name, path, size, duration, width, height, mime, title, _now()),
+        )
+
+
+def _job_to_dict(conn: sqlite3.Connection, row: sqlite3.Row, include_details: bool = True) -> dict[str, Any]:
+    job = dict(row)
+    try:
+        stored = json.loads(job.pop("options_json", None) or "{}")
+    except (TypeError, ValueError):
+        stored = {}
+    job["cancel_requested"] = bool(job.get("cancel_requested"))
+    job["options_summary"] = "自定义解析源" if stored.get("source") else ""
+    if include_details:
+        items = conn.execute(
+            """
+            SELECT id, job_id, position, title, source, page_url, status, progress, message,
+                   file_id, error, duration, cover, lazy
+            FROM job_items WHERE job_id = ? ORDER BY position
+            """,
+            (job["id"],),
+        ).fetchall()
+        files = conn.execute(
+            _FILE_SELECT + " WHERE files.job_id = ? ORDER BY created_at, rowid", (job["id"],)
+        ).fetchall()
+        job["items"] = [dict(item) for item in items]
+        job["files"] = [_file_to_dict(item) for item in files]
+        video_files = [f for f in job["files"] if f["kind"] in ("video", "merged")]
+        job["file_count"] = len(video_files)
+        job["has_archive"] = job["type"] == "download" and len(video_files) > 1 and job["status"] in (
+            "completed",
+            "partial",
+        )
+    return job
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with _session() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return _job_to_dict(conn, row) if row else None
+
+
+def get_job_options_json(job_id: str) -> str | None:
+    with _session() as conn:
+        row = conn.execute("SELECT options_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return row["options_json"] if row else None
+
+
+def get_job_items_with_blob(job_id: str) -> list[dict[str, Any]]:
+    with _session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM job_items WHERE job_id = ? ORDER BY position", (job_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def list_jobs(limit: int = 30) -> list[dict[str, Any]]:
+    with _session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 100)),)
+        ).fetchall()
+        return [_job_to_dict(conn, row) for row in rows]
+
+
+def pending_job_ids() -> list[str]:
+    with _session() as conn:
+        rows = conn.execute(
+            "SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at"
+        ).fetchall()
+        return [row["id"] for row in rows]
+
+
+_FILE_SELECT = """
+    SELECT files.*, COALESCE(
+        (SELECT cover FROM job_items WHERE job_items.file_id = files.id AND cover IS NOT NULL LIMIT 1),
+        (SELECT cover FROM job_items WHERE job_items.job_id = files.job_id AND cover IS NOT NULL LIMIT 1),
+        ''
+    ) AS cover
+    FROM files
+"""
+
+
+def list_files(limit: int = 200) -> list[dict[str, Any]]:
+    with _session() as conn:
+        rows = conn.execute(
+            _FILE_SELECT + " ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 500)),)
+        ).fetchall()
+        return [_file_to_dict(row) for row in rows]
+
+
+def get_file(file_id: str) -> dict[str, Any] | None:
+    with _session() as conn:
+        row = conn.execute(_FILE_SELECT + " WHERE files.id = ?", (file_id,)).fetchone()
+        return _file_to_dict(row) if row else None
+
+
+def delete_file_record(file_id: str) -> None:
+    with _session() as conn:
+        conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        conn.execute("UPDATE jobs SET output_file_id = NULL WHERE output_file_id = ?", (file_id,))
+        conn.execute("UPDATE job_items SET file_id = NULL WHERE file_id = ?", (file_id,))
+
+
+def set_cancel_requested(job_id: str) -> None:
+    with _session() as conn:
+        conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job_id,))
+
+
+def is_cancel_requested(job_id: str) -> bool:
+    with _session() as conn:
+        row = conn.execute("SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return bool(row and row["cancel_requested"])
+
+
+def recover_interrupted_jobs() -> list[str]:
+    """Mark in-flight jobs from a previous process as failed; return queued jobs to enqueue."""
+    with _session() as conn:
+        running = conn.execute("SELECT id FROM jobs WHERE status IN ('running', 'cancelling')").fetchall()
+        for row in running:
+            conn.execute(
+                """
+                UPDATE jobs SET status = 'failed', stage = '已中断', finished_at = ?,
+                    error = '服务曾重启，任务已中断。已完成的文件仍保留在素材库，可重新提交。'
+                WHERE id = ?
+                """,
+                (_now(), row["id"]),
+            )
+            conn.execute(
+                "UPDATE job_items SET status = 'failed', message = '服务重启导致中断' WHERE job_id = ? AND status IN ('running', 'queued')",
+                (row["id"],),
+            )
+        return [
+            row["id"]
+            for row in conn.execute("SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at").fetchall()
+        ]
+
+
+def stats() -> dict[str, int]:
+    with _session() as conn:
+        jobs = conn.execute("SELECT COUNT(*) AS n FROM jobs").fetchone()["n"]
+        files = conn.execute("SELECT COUNT(*) AS n FROM files").fetchone()["n"]
+        total_size = conn.execute("SELECT COALESCE(SUM(size), 0) AS n FROM files").fetchone()["n"]
+        active = conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running', 'cancelling')"
+        ).fetchone()["n"]
+        return {"jobs": jobs, "files": files, "total_size": total_size, "active_jobs": active}

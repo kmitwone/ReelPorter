@@ -1,0 +1,15 @@
+.venv/
+data/
+.Playwright/
+.playwright-cli/
+__pycache__/
+*.py[cod]
+*.log
+build_deps/
+build_tmp/
+dist/
+打包/
+videodl_outputs/
+tools/Logs/
+.workbuddy/
+videodl-src/.git-upstream/
