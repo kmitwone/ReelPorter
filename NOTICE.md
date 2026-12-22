@@ -13,8 +13,9 @@
 - 项目：[CharlesPikachu/videodl](https://github.com/CharlesPikachu/videodl)
 - 版权：Copyright (c) CharlesPikachu
 - 许可：**PolyForm Noncommercial License 1.0.0**（非商业许可）
-- 本仓库中的 `videodl-src/` 为上游代码的原样副本，版本对应上游提交 `41fd351`（2026-12-21）。
-- 上游 `LICENSE`、`README.md`、`CITATION.cff`、`CODE_OF_CONDUCT.md` 与 `docs/` **均原样保留，未做修改**。
+- 本仓库中的 `videodl-src/` 为上游代码的副本，版本对应上游提交 `41fd351`（2026-12-21）。
+- 为控制仓库体积，仅保留了运行所必需及署名所需的文件：`videodl/`（引擎包）、`LICENSE`、`README.md`、`CITATION.cff`、`CODE_OF_CONDUCT.md`、`docs/*.md`、`docs/logo.png`、`docs/pikachu.jpg`、`setup.py`、`requirements.txt`。其中上游 `LICENSE`、`README.md`、`CITATION.cff`、`CODE_OF_CONDUCT.md` **原样保留，未做任何修改**。
+- 已移除的仅为与运行无关的上游仓库资产：`.github/`（issue 模板、赞助商 banner、workflow）、`daily_test_results/`（上游 CI 产物）、`docs/screenshot.gif` 与 `docs/screenshot.mp4`（演示图，上游通过 GitHub raw 远程地址引用）、`mcp/`、`scripts/`、`index.html`、`Makefile`、`MANIFEST.in`、`.readthedocs.yaml`。这些文件均不影响引擎运行，可从上游仓库按同一提交取回。
 
 **这意味着**：任何包含 `videodl-src/` 或打包了 videodl 引擎的发行物（`打包/` 下的 Windows、macOS、Android 包）都受 PolyForm Noncommercial 1.0.0 约束，**不得用于商业用途**。商业使用需另行向上游作者取得授权。
 
