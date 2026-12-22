@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import unescape
 from typing import Any
 
 import requests
@@ -87,7 +88,7 @@ def _get_html(url: str, options) -> str:
 
 
 def _jsonld_season(html: str) -> dict[str, Any]:
-    """Find the TVSeason node in any application/ld+json block."""
+    """Find the first TVSeries/TVSeason node in any application/ld+json block."""
     for block in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S):
         try:
             data = json.loads(block)
@@ -99,7 +100,7 @@ def _jsonld_season(html: str) -> dict[str, Any]:
         if not isinstance(nodes, list):
             continue
         for node in nodes:
-            if isinstance(node, dict) and node.get("@type") == "TVSeason":
+            if isinstance(node, dict) and node.get("@type") in ("TVSeries", "TVSeason"):
                 return node
     return {}
 
@@ -115,7 +116,7 @@ def _extract_vid(text: str) -> str:
 
 
 def _jsonld_seasons(html: str) -> list[dict[str, Any]]:
-    """Find TVSeason nodes in any application/ld+json blocks."""
+    """Find TVSeries/TVSeason nodes in any application/ld+json blocks."""
     seasons: list[dict[str, Any]] = []
     for block in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S):
         try:
@@ -128,7 +129,7 @@ def _jsonld_seasons(html: str) -> list[dict[str, Any]]:
         if not isinstance(nodes, list):
             continue
         for node in nodes:
-            if isinstance(node, dict) and node.get("@type") == "TVSeason":
+            if isinstance(node, dict) and node.get("@type") in ("TVSeries", "TVSeason"):
                 seasons.append(node)
     return seasons
 
@@ -168,7 +169,7 @@ def fetch_catalog(series_id: str, options) -> dict[str, Any]:
     if not title:
         m = re.search(r'<meta[^>]*property="og:title"[^>]*content="([^"]+)"', html)
         if m:
-            title = re.split(r"\s*[\|｜]\s*", m.group(1))[0].strip()
+            title = re.split(r"\s*[\|｜]\s*", unescape(m.group(1)))[0].strip()
     # og:title looks like "剧名 第1集 | 在线免费观看 | 红果短剧"; normalise to the drama name.
     title = re.sub(r"\s*第\d+集\s*$", "", title).strip()
     if not title:
@@ -183,7 +184,7 @@ def fetch_catalog(series_id: str, options) -> dict[str, Any]:
     if not cover:
         m = re.search(r'<meta[^>]*property="og:image"[^>]*content="([^"]+)"', html)
         if m:
-            cover = m.group(1).strip()
+            cover = unescape(m.group(1)).strip()
     description = ""
     for candidate in seasons:
         desc = str(candidate.get("description") or "").strip()
@@ -227,6 +228,8 @@ def fetch_catalog(series_id: str, options) -> dict[str, Any]:
     if not total:
         total = len(numbers) or (max(vids) if vids else 0)
     total = max(total, max(vids) if vids else 0)
+    if numbers:
+        total = max(total, numbers[-1])
     if total <= 0:
         raise HongguoError("这部剧没有解析出任何剧集信息，可能页面结构已变化。", "hongguo_no_episodes")
     total = min(total, 5000)
