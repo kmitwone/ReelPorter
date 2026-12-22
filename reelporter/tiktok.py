@@ -163,6 +163,44 @@ def _normalize_episode(item: dict[str, Any], drama_id: str, fallback_number: int
     }
 
 
+def _fetch_covers_from_region(session, base: dict[str, Any], drama_id: str, referer: str, options, region: str) -> dict[str, str]:
+    """从指定地区重新拉一遍剧集目录，只返回 {item_id: cover} 映射，用于补齐封面。"""
+    covers: dict[str, str] = {}
+    cursor = "0"
+    for _ in range(1, 30):
+        try:
+            data = _get_json(
+                session,
+                "/api/drama/episode/item_list/",
+                {**base, "region": region, "dramaID": drama_id, "cursor": cursor, "count": "24", "coverFormat": "2"},
+                options,
+                referer,
+            )
+        except Exception:
+            break
+        if data.get("statusCode") not in (0, None):
+            break
+        items = data.get("itemList") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "")
+            video = item.get("video") or {}
+            candidate = None
+            for key in ("cover", "originCover", "dynamicCover"):
+                value = video.get(key)
+                if isinstance(value, str) and value.startswith("http"):
+                    candidate = value
+                    break
+            if item_id and candidate:
+                covers[item_id] = candidate
+        next_cursor = str(data.get("cursor") or "")
+        if not data.get("hasMore") or not items or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return covers
+
+
 def fetch_catalog(drama_id: str, options) -> dict[str, Any]:
     """Fetch drama detail + every episode-list page using TikTok's public web API."""
     session = requests.Session()
@@ -237,6 +275,19 @@ def fetch_catalog(drama_id: str, options) -> dict[str, Any]:
     episodes.sort(key=lambda ep: ep["episode"])
     if not episodes:
         raise TikTokError("这部剧没有返回可用的剧集目录，可能是地区限制或已下架。", "tiktok_no_episodes")
+    # 实测美区（region=US）的短剧剧集接口已不再下发封面（video.cover / originCover 都是空串），
+    # 而 SG / JP / GB / CA 等区仍会返回。这里只在整份目录一条封面都没有时，用 SG 区补一轮，
+    # 且只回填封面，不改变剧集列表本身，避免为了封面影响目录完整性。
+    if not any(ep.get("cover") for ep in episodes):
+        covers = _fetch_covers_from_region(session, base, drama_id, referer, options, region="SG")
+        if covers:
+            for ep in episodes:
+                if not ep.get("cover"):
+                    found = covers.get(ep.get("item_id"))
+                    if found:
+                        ep["cover"] = found
+            if not cover:
+                cover = episodes[0].get("cover")
     expected_total = max(total_hint, total_from_list)
     # "truncated" must mean we hit our safety cap, not that some episodes are missing.
     truncated = cap_reached and expected_total > len(episodes)

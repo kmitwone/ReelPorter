@@ -203,9 +203,29 @@
     });
   }
 
+  function readSavedSettings() {
+    const direct = localStorage.getItem(STORAGE_KEY);
+    if (direct) return direct;
+    // 项目改名时换过 localStorage 键名，旧键里的 Cookie / 代理设置会读不到。
+    // 这里兜底接管任何以 "-options-v1" 结尾的旧键，避免用户设置凭空消失。
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key && key !== STORAGE_KEY && key.endsWith("-options-v1")) {
+          const value = localStorage.getItem(key);
+          if (value) {
+            localStorage.setItem(STORAGE_KEY, value);
+            return value;
+          }
+        }
+      }
+    } catch (_) { /* storage unavailable */ }
+    return null;
+  }
+
   function loadSettings() {
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      const saved = JSON.parse(readSavedSettings() || "{}");
       if (saved && typeof saved === "object") {
         state.settings = {
           source: typeof saved.source === "string" ? saved.source : "",
