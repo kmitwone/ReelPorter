@@ -24,7 +24,7 @@ EXCLUDE_GLOBS = [
 # 这些必须带上
 REQUIRED = [
     "app.py", "start.bat", "install.bat", "requirements.txt", "requirements-engine.txt",
-    "README.md", "reelporter", "static", "videodl-src", "tools",
+    "README.md", "reelporter", "static", "vendor", "tools",
 ]
 
 

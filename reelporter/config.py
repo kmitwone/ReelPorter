@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-ENGINE_SRC_DIR = ROOT_DIR / "videodl-src"
+ENGINE_SRC_DIR = ROOT_DIR / "vendor"
 STATIC_DIR = ROOT_DIR / "static"
 DATA_DIR = Path(os.environ.get("REELPORTER_DATA", str(ROOT_DIR / "data"))).resolve()
 DOWNLOAD_DIR = DATA_DIR / "downloads"

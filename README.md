@@ -116,7 +116,7 @@ TikTok 的链接分四类，面板会先分类再动手，不再把主页链接�
 3. 双击 `start.bat` 启动，浏览器自动打开 `http://127.0.0.1:8765`。
 4. 如果要下 TikTok，让对方在「解析设置」里填自己的 Cookie —— Cookie 不要共用。
 
-包内保留 `videodl-src/`（引擎源码）与 `tools/N_m3u8DL-RE.exe`，所以对方不需要再拉 GitHub 仓库；`data/` 首次启动会自动重建。
+包内保留 `vendor/`（引擎源码与上游许可）和 `tools/N_m3u8DL-RE.exe`，所以对方不需要再拉 GitHub 仓库；`data/` 首次启动会自动重建。
 
 ## 当前支持的合集形态
 
@@ -193,6 +193,7 @@ reelporter/
   db.py                SQLite 持久化
   config.py            路径与上限
 static/                控制面板 UI
+vendor/                引擎源码（videodl 与上游许可）
 tools/                 内置 N_m3u8DL-RE
 scripts/               浏览器 UI 检查
 data/                  运行时数据（数据库、成品、日志）
