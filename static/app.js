@@ -1258,7 +1258,11 @@
       head.setAttribute("aria-expanded", expanded ? "true" : "false");
       const chev = el("span", "job-detail-chevron");
       chev.innerHTML = ICONS.chevron;
-      const label = el("span", "job-detail-label", `集数明细 · 共 ${items.length} 集`);
+      // 列表接口最多带 200 条明细，但任务真实集数在 items_total 里，
+      // 这里必须用它，否则上千集的任务会被显示成"共 200 集"。
+      const totalItems = Number(job.items_total) || items.length;
+      const truncatedNote = job.items_truncated ? `（已加载 ${items.length}）` : "";
+      const label = el("span", "job-detail-label", `集数明细 · 共 ${totalItems} 集${truncatedNote}`);
       const tail = el("span", "job-detail-tail", `${completedCount} 完成 · ${failedCount} 失败`);
       head.append(chev, label, tail);
       head.addEventListener("click", toggleDetail);
