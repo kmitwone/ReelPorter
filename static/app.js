@@ -454,7 +454,7 @@
     incoming.forEach((it) => {
       if (existingTokens.has(it.token)) return;
       state.parsed.items.push(it);
-      state.selection.add(it.token);
+      if (!it.needs_login) state.selection.add(it.token);
     });
     const groups = computeGroups(state.parsed);
     if (isNewGroup && groups.length > 1) {
@@ -624,6 +624,19 @@
     const checkbox = $("input", node);
     checkbox.checked = selected;
     checkbox.setAttribute("aria-label", `选择：${item.title}`);
+    if (item.needs_login) {
+      // 红果等平台对未登录访客只公开前几集的分集地址，其余集数点下载也拿不到地址，
+      // 因此直接标记为不可选，避免用户全选后整批失败。
+      state.selection.delete(item.token);
+      node.classList.add("is-locked");
+      node.classList.remove("is-selected");
+      checkbox.disabled = true;
+      checkbox.checked = false;
+      node.tabIndex = -1;
+      node.setAttribute("aria-disabled", "true");
+      const badge = el("span", "card-locked-badge", "需登录");
+      $(".card-thumb", node).appendChild(badge);
+    }
     const thumb = $(".card-thumb", node);
     if (item.cover) {
       const img = document.createElement("img");
@@ -646,10 +659,15 @@
     thumb.appendChild(order);
     node.addEventListener("click", (event) => {
       event.preventDefault();
+      if (item.needs_login) return;
       toggleItem(item.token, node);
     });
     node.addEventListener("keydown", (event) => {
-      if (event.key === " " || event.key === "Enter") { event.preventDefault(); toggleItem(item.token, node); }
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        if (item.needs_login) return;
+        toggleItem(item.token, node);
+      }
     });
     node.tabIndex = 0;
     node.setAttribute("role", "checkbox");
@@ -724,8 +742,11 @@
 
   function setGroupSelection(group, on) {
     group.items.forEach((item) => {
-      if (on) state.selection.add(item.token);
-      else state.selection.delete(item.token);
+      if (on) {
+        if (!item.needs_login) state.selection.add(item.token);
+      } else {
+        state.selection.delete(item.token);
+      }
     });
     updateSelectionUI();
   }
@@ -754,18 +775,21 @@
     const items = parsed.items;
     const groups = computeGroups(parsed);
     const multiGroup = groups.length > 1;
-    const selectedItems = items.filter((it) => state.selection.has(it.token));
-    const all = items.length > 0 && selectedItems.length === items.length;
-    const some = selectedItems.length > 0 && selectedItems.length < items.length;
+    const selectable = items.filter((it) => !it.needs_login);
+    const locked = items.length - selectable.length;
+    const selectedItems = items.filter((it) => state.selection.has(it.token) && !it.needs_login);
+    const all = selectable.length > 0 && selectedItems.length === selectable.length;
+    const some = selectedItems.length > 0 && selectedItems.length < selectable.length;
     const selectAll = $("#selectAll");
     selectAll.checked = all;
     selectAll.indeterminate = some;
     $("#selectAllLabel").textContent = selectAll.indeterminate
       ? "部分已选"
-      : (multiGroup ? "全选所有剧" : "全选");
-    $("#selectionSummary").textContent = multiGroup
-      ? `已选 ${selectedItems.length} / ${items.length} 集 · ${countSelectedGroups(groups)} / ${groups.length} 部剧`
-      : `已选 ${selectedItems.length} / ${items.length} 项`;
+      : (multiGroup ? "全选所有剧" : (locked ? `全选可下载 ${selectable.length} 集` : "全选"));
+    const baseSummary = multiGroup
+      ? `已选 ${selectedItems.length} / ${selectable.length} 集 · ${countSelectedGroups(groups)} / ${groups.length} 部剧`
+      : `已选 ${selectedItems.length} / ${selectable.length} 项`;
+    $("#selectionSummary").textContent = locked ? `${baseSummary} · ${locked} 集需登录不可选` : baseSummary;
 
     // Cards
     $$(".video-card").forEach((card) => {
@@ -791,23 +815,26 @@
     $$(".drama-group", $("#groupList")).forEach((section) => {
       const group = groups.find((g) => g.key === section.dataset.groupKey);
       if (!group) return;
-      const picked = group.items.filter((it) => state.selection.has(it.token)).length;
+      const selectableGroup = group.items.filter((it) => !it.needs_login).length;
+      const lockedGroup = group.items.length - selectableGroup;
+      const picked = group.items.filter((it) => state.selection.has(it.token) && !it.needs_login).length;
       const total = group.items.length;
       const input = $("input", $(".drama-check", section));
       if (input) {
-        input.checked = total > 0 && picked === total;
-        input.indeterminate = picked > 0 && picked < total;
+        input.checked = selectableGroup > 0 && picked === selectableGroup;
+        input.indeterminate = picked > 0 && picked < selectableGroup;
       }
       const info = $(".drama-selected", section);
       if (info) {
-        info.textContent = picked === total && total > 0
-          ? `已全选 ${total} 集`
+        const suffix = lockedGroup ? ` · ${lockedGroup} 集需登录` : "";
+        info.textContent = picked === selectableGroup && selectableGroup > 0
+          ? `已全选 ${selectableGroup} 集${suffix}`
           : picked > 0
-            ? `已选 ${picked} / ${total} 集`
-            : `${total} 集未选`;
+            ? `已选 ${picked} / ${selectableGroup} 集${suffix}`
+            : `${selectableGroup} 集未选${suffix}`;
         info.classList.toggle("is-on", picked > 0);
       }
-      section.classList.toggle("is-full-selected", total > 0 && picked === total);
+      section.classList.toggle("is-full-selected", selectableGroup > 0 && picked === selectableGroup);
     });
 
     // Action bar
@@ -882,21 +909,13 @@
   /* ------------------------------ Submit job ------------------------------ */
   async function submitJob() {
     if (!state.parsed || state.submitting) return;
-    const selected = state.parsed.items.filter((it) => state.selection.has(it.token));
+    const selected = state.parsed.items.filter((it) => state.selection.has(it.token) && !it.needs_login);
     if (!selected.length) { toast("请先选择至少一个视频", "error"); return; }
     if (state.mergeMode && selected.length < 2) { toast("合并下载至少需要选择 2 个视频", "error"); return; }
     if (selected.some((it) => it.source === "TikTokShortDramaClient") && !state.settings.cookies) {
       toast("TikTok 短剧播放需要登录，请先填写已登录 TikTok 的浏览器 Cookie", "error");
       openSettings();
       return;
-    }
-    if (selected.some((it) => it.source === "HongguoShortDramaClient" && it.needs_login)) {
-      if (!state.settings.cookies) {
-        toast("红果短剧未登录只能播放前几集：请先在「解析设置 → Cookie」填写 hongguoduanju.com 的浏览器 Cookie 并重新解析，或只勾选已解锁的集数", "error");
-        openSettings();
-        return;
-      }
-      // 已填写 Cookie：先让后端在下载时用 Cookie 重新解析，若仍未解锁会给出明确提示。
     }
     const payload = {
       mode: state.mergeMode ? "merge" : "download",
@@ -1438,8 +1457,11 @@
     });
     $("#selectAll").addEventListener("change", (event) => {
       if (!state.parsed) return;
-      if (event.target.checked) state.parsed.items.forEach((it) => state.selection.add(it.token));
-      else state.selection.clear();
+      if (event.target.checked) {
+        state.parsed.items.forEach((it) => { if (!it.needs_login) state.selection.add(it.token); });
+      } else {
+        state.selection.clear();
+      }
       updateSelectionUI();
     });
     $("#clearSelection").addEventListener("click", () => {
