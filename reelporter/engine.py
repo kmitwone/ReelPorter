@@ -1177,15 +1177,19 @@ class LazyResolver:
             vid = self._lookup_hongguo_vid(item)
         if not vid:
             raise EngineError(
-                "这一集需要登录红果账号后才能取得播放地址；红果网页版仅前几集可免登录播放。"
-                "请在浏览器登录 hongguoduanju.com 后，把完整 Cookie 填到「解析设置 → Cookie」并重新解析该链接，"
-                "或改选已解锁的集数。如果已填写 Cookie，可能是该 Cookie 未登录红果或已失效。",
+                "这一集拿不到分集媒体 ID：红果网页版对未登录访客只在页面里公开前几集的分集 ID，"
+                "其余集数要登录后才能取得播放地址。请在浏览器登录 hongguoduanju.com，把完整 Cookie 填到"
+                "「解析设置 → Cookie」后重新解析该链接；仍失败说明该页面没有向当前账号公开这一集，"
+                "可以改选已解锁的集数。",
                 422,
                 "hongguo_login_required",
             )
-        download_url = hongguo.media_url(vid)
+        download_url = (
+            hongguo.resolve_media_url(vid, str(item.get("series_id") or ""), self.options)
+            or hongguo.media_url(vid)
+        )
         VideoInfo = _modules().VideoInfo
-        page_url = str(item.get("page_url") or "") or hongguo.media_url(vid)
+        page_url = str(item.get("page_url") or "") or f"https://hongguoduanju.com/player/{item.get('series_id') or ''}/{vid}"
         headers = {"User-Agent": USER_AGENT, "Referer": page_url}
         info = VideoInfo(
             source="WebMediaGrabber",

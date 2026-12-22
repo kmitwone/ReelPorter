@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from html import unescape
 from typing import Any
 
 import requests
+
+_MEDIA_CACHE: dict[str, tuple[float, str]] = {}
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -27,6 +30,7 @@ DETAIL_RE = re.compile(r"https?://(?:www\.)?hongguoduanju\.com/detail\?(?:[^#]*&
 VID_RE = re.compile(r"(v\d_[A-Za-z0-9_\-]{10,})")
 
 MEDIA_URL_TEMPLATE = "https://hongguoduanju.com/video/public/{vid}/360p.mp4"
+PLAY_INFO_API = "https://hongguoduanju.com/api/video/protected/fallback-play-info"
 
 
 class HongguoError(Exception):
@@ -54,6 +58,68 @@ def is_hongguo_url(url: str) -> bool:
 
 def media_url(vid: str) -> str:
     return MEDIA_URL_TEMPLATE.format(vid=vid)
+
+
+def resolve_media_url(vid: str, series_id: str = "", options=None) -> str:
+    """Ask the web player's play-info API for the signed CDN URL of one episode.
+
+    The public /video/public/{vid}/360p.mp4 shortcut only works for preview
+    episodes; locked episodes return 404 there and must go through this API,
+    which returns a signed main_url. The endpoint does not require a_bogus,
+    but it rate-limits: it intermittently answers 403
+    {"error":"public_fallback_unavailable"} and recovers on the next call.
+    """
+    if not vid:
+        return ""
+    cached = _MEDIA_CACHE.get(vid)
+    if cached and cached[0] > time.time():
+        return cached[1]
+    referer = f"https://hongguoduanju.com/player/{series_id}/{vid}" if series_id else "https://hongguoduanju.com/"
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Referer": referer,
+    }
+    cookies = getattr(options, "cookies", "") if options is not None else ""
+    if cookies:
+        headers["Cookie"] = cookies
+    proxy = getattr(options, "proxy", "") if options is not None else ""
+    session = requests.Session()
+    try:
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.8 * attempt)
+            kwargs: dict[str, Any] = {
+                "params": {"aid": "8662"},
+                "json": {"item_id": vid, "force_refresh": False},
+                "headers": headers,
+                "timeout": 20,
+            }
+            if proxy:
+                kwargs["proxies"] = {"http": proxy, "https": proxy}
+            try:
+                resp = session.post(PLAY_INFO_API, **kwargs)
+            except requests.RequestException:
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                data = resp.json()
+            except ValueError:
+                continue
+            url = str(data.get("main_url") or "").strip()
+            if url.startswith(("http://", "https://")):
+                try:
+                    expire = float(data.get("url_expire") or 0)
+                except (TypeError, ValueError):
+                    expire = 0.0
+                # Cache until the signed URL is close to expiring (keep a safety margin).
+                _MEDIA_CACHE[vid] = (expire - 120 if expire else time.time() + 600, url)
+                return url
+    finally:
+        session.close()
+    return ""
 
 
 def _headers(options) -> dict[str, str]:

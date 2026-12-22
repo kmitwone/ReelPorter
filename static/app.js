@@ -917,7 +917,7 @@
     try {
       const data = await api("/api/jobs", { method: "POST", body: payload });
       toast(payload.mode === "merge" ? `合并任务已创建（${selected.length} 集）` : `下载任务已创建（${selected.length} 项）`, "success");
-      clearResult();
+      // 保留已解析结果：切到任务页后回来仍能看到列表，需要清理时用「清除结果」按钮。
       switchView("tasks");
       if (data.job) upsertJob(data.job, true);
     } catch (err) {
