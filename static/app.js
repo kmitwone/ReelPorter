@@ -416,6 +416,11 @@
     } else {
       if (state.parsed.related || data.collection) state.parsed.related = null;
       (data.warnings || []).forEach((w) => { if (!state.parsed.warnings.includes(w)) state.parsed.warnings.push(w); });
+      // 首次解析若没有封面（例如纯文字结果），后续解析要把封面补上，否则结果面板会一直停在占位图标。
+      if (!state.parsed.cover) {
+        const withCover = incoming.find((it) => it.cover);
+        if (withCover) state.parsed.cover = withCover.cover;
+      }
     }
     const existingTokens = new Set(state.parsed.items.map((it) => it.token));
     incoming.forEach((it) => {
