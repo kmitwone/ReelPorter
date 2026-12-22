@@ -72,7 +72,8 @@ def init_db() -> None:
                     output_file_id TEXT,
                     error TEXT NOT NULL DEFAULT '',
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
-                    hidden INTEGER NOT NULL DEFAULT 0
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    dir_name TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS job_items (
@@ -124,7 +125,11 @@ def init_db() -> None:
 
 # 旧版本库不会自动长出新增列，这里统一补齐，避免启动时 PRAGMA 报 no such column。
 _EXTRA_COLUMNS = {
-    "jobs": {"hidden": "INTEGER NOT NULL DEFAULT 0"},
+    "jobs": {
+        "hidden": "INTEGER NOT NULL DEFAULT 0",
+        # 下载文件夹名。空表示老任务，运行时回退到 job_id。
+        "dir_name": "TEXT NOT NULL DEFAULT ''",
+    },
     "job_items": {
         "vid": "TEXT NOT NULL DEFAULT ''",
         "series_id": "TEXT NOT NULL DEFAULT ''",
@@ -151,15 +156,22 @@ def _file_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
-def create_job(job_id: str, job_type: str, title: str, options: dict[str, Any], items: list[dict[str, Any]]) -> None:
+def create_job(
+    job_id: str,
+    job_type: str,
+    title: str,
+    options: dict[str, Any],
+    items: list[dict[str, Any]],
+    dir_name: str = "",
+) -> None:
     now = _now()
     with _session() as conn:
         conn.execute(
             """
-            INSERT INTO jobs (id, type, title, status, total_items, created_at, options_json)
-            VALUES (?, ?, ?, 'queued', ?, ?, ?)
+            INSERT INTO jobs (id, type, title, status, total_items, created_at, options_json, dir_name)
+            VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)
             """,
-            (job_id, job_type, title, len(items), now, _json_dumps(options)),
+            (job_id, job_type, title, len(items), now, _json_dumps(options), dir_name),
         )
         for position, item in enumerate(items):
             conn.execute(

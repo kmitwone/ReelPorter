@@ -33,6 +33,40 @@ def _safe_filename(title: str, fallback: str = "合集") -> str:
     return name or fallback
 
 
+_DIR_LOCK = threading.Lock()
+
+
+def _allocate_dir_name(title: str) -> str:
+    """给任务分配一个按剧名命名的下载文件夹，重名时追加 (2)、(3)…
+
+    文件夹名只用于人工查找，唯一性靠这里在下载根目录下查重保证；并发提交时用锁串行。
+    """
+    base = _safe_filename(title, "下载任务")
+    if len(base) > 90:
+        # 超长剧名优先按词边界截断，避免把最后一个单词切成半截。
+        cut = base[:90]
+        space = cut.rfind(" ")
+        base = (cut[:space] if space > 40 else cut).strip(" .")
+    base = base.strip(" .") or "下载任务"
+    with _DIR_LOCK:
+        root = config.DOWNLOAD_DIR
+        used: set[str] = set()
+        if root.exists():
+            used = {p.name for p in root.iterdir() if p.is_dir()}
+        name = base
+        counter = 2
+        while name in used:
+            name = f"{base} ({counter})"
+            counter += 1
+    return name
+
+
+def _job_dir(job: dict[str, Any]) -> Path:
+    """任务目录。新任务用剧名，老任务（dir_name 为空）继续用 job_id。"""
+    name = str(job.get("dir_name") or "").strip() or str(job.get("id") or "")
+    return config.DOWNLOAD_DIR / name
+
+
 class JobManager:
     def __init__(self) -> None:
         self._download_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reelporter-download")
@@ -108,7 +142,8 @@ class JobManager:
             "proxy": options.proxy,
             "common_only": options.common_only,
         }
-        db.create_job(job_id, mode, job_title, stored_options, items)
+        dir_name = _allocate_dir_name(job_title)
+        db.create_job(job_id, mode, job_title, stored_options, items, dir_name)
         self._enqueue(job_id)
         job = db.get_job(job_id)
         assert job is not None
@@ -249,7 +284,7 @@ class JobManager:
 
     def _run_download(self, job: dict[str, Any], items: list[dict[str, Any]], options: engine.EngineOptions, resolver: engine.LazyResolver) -> None:
         job_id = job["id"]
-        job_dir = config.DOWNLOAD_DIR / job_id
+        job_dir = _job_dir(job)
         job_dir.mkdir(parents=True, exist_ok=True)
         total = len(items)
         done = 0
@@ -366,7 +401,7 @@ class JobManager:
 
     def _run_merge(self, job: dict[str, Any], items: list[dict[str, Any]], options: engine.EngineOptions, resolver: engine.LazyResolver) -> None:
         job_id = job["id"]
-        job_dir = config.DOWNLOAD_DIR / job_id
+        job_dir = _job_dir(job)
         parts_dir = job_dir / "parts"
         output_dir = job_dir / "output"
         parts_dir.mkdir(parents=True, exist_ok=True)
