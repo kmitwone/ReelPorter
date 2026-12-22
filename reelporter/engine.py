@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from . import config, tiktok
+from . import config, hongguo, tiktok
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_READY = False
@@ -727,6 +727,74 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
     }
 
 
+_HONGGOO_CLIENT = "HongguoShortDramaClient"
+_HONGGOO_PLATFORM = "红果短剧"
+
+
+def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    try:
+        catalog = hongguo.fetch_catalog(match["series_id"], options)
+    except hongguo.HongguoError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    except Exception as exc:
+        raise EngineError(f"红果短剧目录获取失败：{exc}", 422, "hongguo_failed") from exc
+
+    episodes = catalog["episodes"]
+    items: list[dict[str, Any]] = []
+    for ep in episodes:
+        token = uuid.uuid4().hex
+        items.append(
+            {
+                "id": token,
+                "token": token,
+                "title": ep["title"],
+                "source": _HONGGOO_CLIENT,
+                "platform": _HONGGOO_PLATFORM,
+                "page_url": ep.get("page_url") or "",
+                "ext": "mp4",
+                "cover": ep.get("cover"),
+                "duration": ep.get("duration"),
+                "lazy": True,
+                "episode": ep["episode"],
+                "vid": ep.get("vid") or "",
+                "series_id": catalog["series_id"],
+                "needs_login": bool(ep.get("needs_login")),
+            }
+        )
+
+    total = catalog["total"]
+    playable = catalog["playable"]
+    warnings: list[str] = []
+    if playable < total:
+        warnings.append(
+            f"红果网页版仅前 {playable} 集可免登录播放，其余 {total - playable} 集需要登录红果账号；"
+            f"整部剧共 {total} 集已全部列出，标有需登录的集数在下载时会提示先登录。"
+        )
+    if catalog.get("description"):
+        # Keep the description out of the item list; it is only useful as context.
+        pass
+    if len(input_urls) > 1:
+        warnings.append("一次解析一个链接；其余链接将在输入框里按顺序继续解析。")
+
+    return {
+        "input_url": input_urls[0],
+        "url": url,
+        "title": catalog["title"],
+        "platform": _HONGGOO_PLATFORM,
+        "source": _HONGGOO_CLIENT,
+        "collection": len(items) > 1,
+        "collection_title": catalog["title"] if len(items) > 1 else None,
+        "items": items,
+        "related_collection": None,
+        "truncated": False,
+        "requires_login": playable < total,
+        "total_episodes": total,
+        "playable_episodes": playable,
+        "drama_id": catalog["series_id"],
+        "warnings": warnings,
+    }
+
+
 def _run_with_timeout(fn, timeout: float, code: str, message: str) -> Any:
     """Run fn in a daemon thread and fail fast instead of hanging the request forever."""
     result: dict[str, Any] = {}
@@ -881,6 +949,14 @@ def parse_url(text: str, raw_options: dict[str, Any] | None = None) -> dict[str,
     shortdrama = tiktok.match_shortdrama_url(url)
     if shortdrama:
         return _parse_tiktok_shortdrama(url, shortdrama, options, urls)
+    hongguo_match = hongguo.match_url(url)
+    if hongguo_match:
+        return _run_with_timeout(
+            lambda: _parse_hongguo(url, hongguo_match, options, urls),
+            config.PARSE_TIMEOUT,
+            "parse_timeout",
+            "解析超时：读取红果短剧目录用了太久，请稍后重试。",
+        )
     collection = _resolve_collection(url, options)
 
     cached_items: list[tuple[dict[str, Any], Any | None]] = []
@@ -1000,6 +1076,8 @@ class LazyResolver:
             return self._resolve_tiktok(item, work_dir)
         if item.get("source") == "TikTokVideoClient":
             return self._resolve_tiktok_video(item, work_dir)
+        if item.get("source") == _HONGGOO_CLIENT:
+            return self._resolve_hongguo(item, work_dir)
         return resolve_lazy_info(item, self.options, work_dir)
 
     def _resolve_tiktok_video(self, item: dict[str, Any], work_dir: Path) -> Any:
@@ -1067,6 +1145,36 @@ class LazyResolver:
         )
         info.duration = data.get("duration") or item.get("duration")
         info.tiktok_episode = item.get("episode")
+        return info
+
+    def _resolve_hongguo(self, item: dict[str, Any], work_dir: Path) -> Any:
+        vid = str(item.get("vid") or "").strip()
+        if not vid:
+            raise EngineError(
+                "这一集需要登录红果账号后才能取得播放地址；红果网页版仅前几集可免登录播放。"
+                "可以改选已解锁的集数，或在浏览器登录红果后把 Cookie 填到「解析设置 → Cookie」。",
+                422,
+                "hongguo_login_required",
+            )
+        download_url = hongguo.media_url(vid)
+        VideoInfo = _modules().VideoInfo
+        page_url = str(item.get("page_url") or "") or hongguo.media_url(vid)
+        headers = {"User-Agent": USER_AGENT, "Referer": page_url}
+        info = VideoInfo(
+            source="WebMediaGrabber",
+            title=item.get("title") or f"红果短剧 {vid}",
+            download_url=download_url,
+            ext="mp4",
+            save_path=str(Path(work_dir) / f"{vid}.mp4"),
+            identifier=vid,
+            cover_url=item.get("cover"),
+            default_download_headers=headers,
+            download_with_ffmpeg=False,
+            enable_nm3u8dlre=False,
+            download_with_aria2c=False,
+        )
+        info.duration = item.get("duration")
+        info.hongguo_episode = item.get("episode")
         return info
 
     def close(self) -> None:
