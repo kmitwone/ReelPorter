@@ -30,6 +30,7 @@ import random
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -129,24 +130,106 @@ def git_blob(repo: Path, commit: str, path: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def fetch(url: str, timeout: int = 180) -> bytes:
-    """GET a URL, preferring a direct connection before falling back to the env proxy.
+# 线路选择：直连与代理谁更快由实测决定，并按主机缓存结果。
+# 只取一小段做探测并不可靠——直连常常前几百 KB 很快，随后被限速到几十 KB/s，
+# 所以这里让两条线路同时完整下载，谁先完成就用谁的结果，另一条立即中断。
+_ROUTE_TIMEOUT = 300
+_ROUTE_CACHE: dict[str, bool] = {}  # host -> prefer_direct
 
-    CI machines and this workstation both front GitHub with a proxy that stalls
-    large downloads, so direct-first matters. The fallback keeps it usable
-    where a proxy is mandatory.
+
+def _open_route(url: str, direct: bool, timeout: float):
+    handlers: list[urllib.request.BaseHandler] = []
+    if direct:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    return opener.open(req, timeout=timeout)
+
+
+def _download_with_cancel(url: str, direct: bool, done: threading.Event, timeout: float) -> tuple[bytes, float]:
+    """完整下载一条线路；另一条先完成时立即放弃这条。"""
+    resp = _open_route(url, direct, timeout)
+    started = time.monotonic()
+    chunks: list[bytes] = []
+    try:
+        while True:
+            if done.is_set():
+                raise RuntimeError("另一条线路已先完成")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return b"".join(chunks), time.monotonic() - started
+
+
+def _race_routes(url: str, host: str, timeout: int) -> bytes:
+    """两条线路同时下载，取先完成的那条，并记住这个主机的选择。"""
+    done = threading.Event()
+    results: dict[bool, tuple[bytes, float]] = {}
+    errors: dict[bool, Exception] = {}
+
+    def worker(direct: bool) -> None:
+        try:
+            data, elapsed = _download_with_cancel(url, direct, done, timeout)
+        except Exception as exc:  # noqa: BLE001
+            errors[direct] = exc
+            return
+        results[direct] = (data, elapsed)
+        done.set()
+
+    threads = [threading.Thread(target=worker, args=(d,), daemon=True) for d in (True, False)]
+    for t in threads:
+        t.start()
+    # 谁先完成就立刻返回，不等另一条（慢的那条会在下一次读块时自行退出）。
+    deadline = time.monotonic() + timeout + 30
+    while not results and time.monotonic() < deadline:
+        if all(not t.is_alive() for t in threads):
+            break
+        time.sleep(0.1)
+
+    if not results:
+        detail = "；".join(f"{'直连' if d else '代理'}：{e}" for d, e in errors.items()) or "两条线路都没有返回数据"
+        raise RuntimeError(f"下载失败：{url}（{detail}）")
+
+    direct, (data, elapsed) = min(results.items(), key=lambda kv: kv[1][1])
+    info(
+        f"线路竞速 {host}：采用{'直连' if direct else '代理'}（{len(data) / 1e6:.1f} MB，"
+        f"用时 {elapsed:.1f}s）；直连{'完成' if True in results else '失败'}，"
+        f"代理{'完成' if False in results else '失败'}"
+    )
+    _ROUTE_CACHE[host] = direct
+    return data
+
+
+def fetch(url: str, timeout: int = _ROUTE_TIMEOUT) -> bytes:
+    """GET a URL, automatically choosing the faster route (direct or env proxy).
+
+    小请求（API、HTML）和下载（codeload 源码包）在不同网络下快慢可能相反，
+    所以第一次访问某个主机时让两条线路同时完整下载、取先完成的那条，
+    并记住结果；同一主机的后续请求直接走记住的线路，失败再回退到另一条，
+    这样只有代理才能上网的环境也能用。
     """
+    host = urllib.parse.urlparse(url).hostname or ""
+    prefer_direct = _ROUTE_CACHE.get(host)
+    if prefer_direct is None:
+        return _race_routes(url, host, timeout)
+
     last_exc: Exception | None = None
-    for direct in (True, False):
-        handlers: list[urllib.request.BaseHandler] = []
-        if direct:
-            handlers.append(urllib.request.ProxyHandler({}))
-        opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+    for direct in (prefer_direct, not prefer_direct):
         for attempt in range(3):
+            started = time.monotonic()
             try:
-                with opener.open(req, timeout=timeout) as resp:
-                    return resp.read()
+                data, elapsed = _download_with_cancel(url, direct, threading.Event(), timeout)
+                info(
+                    f"下载 {len(data) / 1e6:.1f} MB，线路：{'直连' if direct else '代理'}，"
+                    f"用时 {elapsed:.1f}s"
+                )
+                return data
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 time.sleep(1.0 + attempt)
