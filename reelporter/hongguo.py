@@ -70,6 +70,84 @@ def series_id_from_url(url: str) -> str:
     return match["series_id"] if match else ""
 
 
+# 手机 App 分享出来的链接（novelquickapp.com）：
+#   短链  https://novelquickapp.com/s/uy6hIi0yRZ0/
+#   302 → https://novelquickapp.com/hongguo/ug/pages/video-animation-share?video_id=<19 位数字>&vid=<19 位数字>
+# 这里的 video_id 与红果站的 series_id 是同一套 id（实测 player/{video_id} 直接返回 200 和整部剧的分集），
+# 所以只要把 video_id 取出来，后面的 fetch_catalog / 下载逻辑可以原样复用。
+SHARE_PAGE_RE = re.compile(r"https?://(?:www\.)?novelquickapp\.com/hongguo/ug/pages/video-animation-share", re.I)
+# 这个域名只用来分发短剧分享页，路径以后可能换（真人剧和漫剧就用不同的 page_type），
+# 所以识别按域名做，具体剧集 id 一律从查询串里取，取不到再跟随跳转。
+SHARE_HOST_RE = re.compile(r"https?://(?:www\.)?novelquickapp\.com/", re.I)
+SHARE_SHORT_RE = re.compile(r"https?://(?:www\.)?novelquickapp\.com/s/([A-Za-z0-9]+)", re.I)
+SHARE_ID_RE = re.compile(r"(?:video_id|video_series_id|series_id)=(\d{8,})")
+
+_SHARE_CACHE: dict[str, tuple[float, str]] = {}
+_SHARE_CACHE_TTL = 6 * 60 * 60
+# 分享页按手机 UA 正常返回；用桌面 UA 也能拿到跳转，但没有默认值更稳妥。
+_SHARE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+
+def is_share_url(url: str) -> bool:
+    """是否是 novelquickapp.com 的手机分享链接（短链或分享落地页）。"""
+    text = str(url or "").strip()
+    return bool(SHARE_HOST_RE.match(text))
+
+
+def share_series_id(url: str) -> str:
+    """只从 URL 自身读剧集 id，不联网。分享落地页的查询串里直接带 video_id。"""
+    return _share_id_from_text(str(url or ""))
+
+
+def resolve_share_series_id(url: str, options=None) -> str:
+    """把手机分享链接解析成红果 series_id；短链会跟随 302 找到分享落地页。"""
+    text = str(url or "").strip()
+    series_id = share_series_id(text)
+    if series_id:
+        return series_id
+    match = SHARE_SHORT_RE.match(text)
+    if not match:
+        raise HongguoError("这不是可识别的红果分享链接。", "hongguo_share_unsupported")
+    code = match.group(1)
+    cached = _SHARE_CACHE.get(code)
+    if cached and cached[0] > time.time():
+        return cached[1]
+
+    headers = {
+        "User-Agent": _SHARE_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    kwargs: dict[str, Any] = {"headers": headers, "timeout": 20, "allow_redirects": True}
+    proxy = getattr(options, "proxy", "") if options is not None else ""
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    session = requests.Session()
+    try:
+        resp = session.get(text, **kwargs)
+    except requests.RequestException as exc:
+        raise HongguoError(f"红果分享链接打不开：{exc}", "hongguo_share_http") from exc
+    finally:
+        session.close()
+
+    series_id = _share_id_from_text(resp.url) or _share_id_from_text(resp.text or "")
+    if not series_id:
+        raise HongguoError(
+            "这个分享链接里没有找到剧集 id，可能是活动页或链接已失效。换一个分享链接再试。",
+            "hongguo_share_unsupported",
+        )
+    _SHARE_CACHE[code] = (time.time() + _SHARE_CACHE_TTL, series_id)
+    return series_id
+
+
+def _share_id_from_text(text: str) -> str:
+    match = SHARE_ID_RE.search(str(text or ""))
+    return match.group(1) if match else ""
+
+
 def cookie_for(options) -> str:
     """Hongguo only accepts its own login cookie; fall back to the generic slot."""
     if options is None:

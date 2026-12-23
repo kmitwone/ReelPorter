@@ -838,10 +838,24 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
     }
 
 
+def _parse_hongguo_share(url: str, options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    """手机分享链接（novelquickapp.com）：先把 video_id 挖出来当 series_id，再走常规红果解析。"""
+    try:
+        series_id = hongguo.resolve_share_series_id(url, options)
+    except hongguo.HongguoError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    if not series_id:
+        raise EngineError("这个红果分享链接里没有找到剧集信息。", 422, "hongguo_share_unsupported")
+    result = _parse_hongguo(url, {"series_id": series_id, "vid": ""}, options, input_urls)
+    result.setdefault("warnings", []).append(
+        "已识别为红果手机分享链接：用分享里的剧集 id 直接读取了整部剧，分集顺序与 App 内一致。"
+    )
+    return result
+
+
 def _run_with_timeout(fn, timeout: float, code: str, message: str) -> Any:
     """Run fn in a daemon thread and fail fast instead of hanging the request forever."""
     result: dict[str, Any] = {}
-
     def target() -> None:
         try:
             result["value"] = fn()
@@ -992,6 +1006,14 @@ def parse_url(text: str, raw_options: dict[str, Any] | None = None) -> dict[str,
     shortdrama = tiktok.match_shortdrama_url(url)
     if shortdrama:
         return _parse_tiktok_shortdrama(url, shortdrama, options, urls)
+    # 手机 App 分享链接（novelquickapp.com）：短链要跟一次 302，放在红果正片匹配之前。
+    if hongguo.is_share_url(url):
+        return _run_with_timeout(
+            lambda: _parse_hongguo_share(url, options, urls),
+            config.PARSE_TIMEOUT,
+            "parse_timeout",
+            "解析超时：展开红果分享链接用了太久，请稍后重试。",
+        )
     hongguo_match = hongguo.match_url(url)
     if hongguo_match:
         return _run_with_timeout(
