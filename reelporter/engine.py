@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from . import config, hongguo, tiktok
+from . import config, douyin, hongguo, tiktok
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_READY = False
@@ -51,6 +51,8 @@ PLATFORM_NAMES = {
     "HaokanVideoClient": "好看视频",
     "HuyaVideoClient": "虎牙",
     "DouyinVideoClient": "抖音",
+    # 主页 / 合集列表由本地浏览器抓取，下载仍走单条视频链路。
+    "DouyinWebClient": "抖音",
     "DailymotionVideoClient": "Dailymotion",
     "RedditVideoClient": "Reddit",
     "TEDVideoClient": "TED",
@@ -300,7 +302,7 @@ def _api_get(url: str, options: EngineOptions, params: dict[str, Any] | None = N
 
 def _resolve_short_url(url: str, options: EngineOptions) -> str:
     host = (urlparse(url).hostname or "").lower()
-    if host not in ("b23.tv", "bili2233.cn") and not tiktok.is_short_host(url):
+    if host not in ("b23.tv", "bili2233.cn") and not tiktok.is_short_host(url) and not douyin.is_short_host(url):
         return url
     headers = {"User-Agent": USER_AGENT}
     kwargs: dict[str, Any] = {"headers": headers, "timeout": 10, "allow_redirects": True, "stream": True}
@@ -763,6 +765,146 @@ def _parse_tiktok_shortdrama(url: str, match: dict[str, str], options: EngineOpt
 _HONGGOO_CLIENT = "HongguoShortDramaClient"
 _HONGGOO_PLATFORM = "红果短剧"
 
+_DOUYIN_CLIENT = "DouyinWebClient"
+_DOUYIN_PLATFORM = "抖音"
+
+
+def _douyin_payload(
+    url: str,
+    listing: dict[str, Any],
+    options: EngineOptions,
+    input_urls: list[str],
+    kind: str,
+) -> dict[str, Any]:
+    """把抖音列表（主页 / 合集 / 短剧）统一成面板要的结构。"""
+    items: list[dict[str, Any]] = []
+    for entry in listing["items"]:
+        token = uuid.uuid4().hex
+        episode = entry.get("episode")
+        title = entry["title"]
+        if isinstance(episode, int) and episode > 0:
+            title = f"第{episode:02d}集 {title}"[:110]
+        items.append(
+            {
+                "id": token,
+                "token": token,
+                "title": title,
+                "source": _DOUYIN_CLIENT,
+                "platform": _DOUYIN_PLATFORM,
+                "page_url": entry["page_url"],
+                "ext": "mp4",
+                "cover": entry.get("cover") or None,
+                "duration": entry.get("duration"),
+                "lazy": True,
+                # jobs.py 只落库固定字段：作品 id 走 vid 列，集号走 episode 列。
+                "vid": entry["aweme_id"],
+                "episode": episode if isinstance(episode, int) else None,
+            }
+        )
+
+    warnings: list[str] = []
+    if kind == "series":
+        warnings.append(
+            f"已识别为抖音短剧，自动展开全部 {len(items)} 集；只要某一集的话，在下方取消勾选其余集数即可。"
+        )
+    if listing.get("truncated"):
+        total = int(listing.get("total_count") or 0)
+        reason = listing.get("reason")
+        if reason == "timeout":
+            warnings.append(
+                f"作品较多，本次只取到 {len(items)} 条（抓取时间用完了）"
+                + (f"，该主页共 {total} 条。" if total > len(items) else "。")
+                + "再解析一次通常会接着往后取，或在「通用 Cookie」填好已登录 douyin.com 的 Cookie 后重试。"
+            )
+        elif total > len(items):
+            # 页面滚到底了但总数对不上：抖音对未登录 / 低权重访问只放出前面一部分作品。
+            warnings.append(
+                f"该主页共 {total} 条作品，本次只取到 {len(items)} 条。"
+                "抖音对未登录或权重较低的访问只放出一部分，"
+                "在「解析设置 → 通用 Cookie」填好已登录 douyin.com 的 Cookie 后重新解析能取到更多。"
+            )
+        elif reason == "plateau":
+            warnings.append(
+                f"只取到 {len(items)} 条：页面已经滚到底，但平台说后面还有。"
+                "这通常是未登录或访问被限流，在「解析设置 → 通用 Cookie」填好已登录 douyin.com 的 Cookie "
+                "后重新解析会更完整。"
+            )
+        else:
+            warnings.append(f"条目较多，本次只展开前 {len(items)} 条（已达到单次抓取上限）。")
+    if listing.get("skipped_gallery"):
+        warnings.append(f"其中 {listing['skipped_gallery']} 条是图文作品（没有 mp4 视频），已跳过。")
+    if not str(getattr(options, "cookies", "") or "").strip():
+        warnings.append(
+            "列表是在本机浏览器里读出来的。如果内容显示不全、或打开页面时提示登录，"
+            "请在「解析设置 → 通用 Cookie」粘贴已登录 douyin.com 的完整 Cookie 后重新解析。"
+        )
+    else:
+        warnings.append("已使用「解析设置 → 通用 Cookie」里的抖音 Cookie 读取列表。")
+    if len(input_urls) > 1:
+        warnings.append("一次解析一个链接；其余链接将在输入框里按顺序继续解析。")
+
+    return {
+        "input_url": input_urls[0],
+        "url": url,
+        "title": listing["title"],
+        "platform": _DOUYIN_PLATFORM,
+        "source": _DOUYIN_CLIENT,
+        "collection": len(items) > 1,
+        "collection_title": listing["title"] if len(items) > 1 else None,
+        "items": items,
+        "related_collection": None,
+        "truncated": bool(listing.get("truncated")),
+        "requires_login": False,
+        "total_episodes": max(int(listing.get("total_hint") or 0), len(items)),
+        "loaded_episodes": len(items),
+        "warnings": warnings,
+    }
+
+
+def _parse_douyin_listing(
+    url: str, kind: dict[str, str], options: EngineOptions, input_urls: list[str]
+) -> dict[str, Any]:
+    """抖音主页 / 合集：用本机浏览器抓作品列表，下载时再逐条回单条视频链路。"""
+    is_user = kind["kind"] == "user"
+    target = "主页" if is_user else "合集"
+    # 抖音列表不再按条数截断（原来主页借用 MAX_PROFILE_ITEMS=60，实际只出 61 条），
+    # 这里只留一个安全阀，真正的收敛靠「滚到底 / has_more=0 / 时间预算」。
+    limit = config.MAX_DOUYIN_LIST_ITEMS
+    try:
+        listing = douyin.fetch_listing(kind["kind"], kind["id"], options, limit)
+    except douyin.DouyinError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    except Exception as exc:
+        raise EngineError(f"抖音{target}读取失败：{exc}", 422, "douyin_failed") from exc
+    return _douyin_payload(url, listing, options, input_urls, kind="listing")
+
+
+def _parse_douyin_series(
+    url: str, series_id: str, options: EngineOptions, input_urls: list[str]
+) -> dict[str, Any]:
+    """短剧系列页：直接按 series_id 抓全集。"""
+    try:
+        listing = douyin.fetch_series(series_id, options, config.MAX_COLLECTION_ITEMS)
+    except douyin.DouyinError as exc:
+        raise EngineError(exc.message, 422, exc.code) from exc
+    except Exception as exc:
+        raise EngineError(f"抖音短剧读取失败：{exc}", 422, "douyin_failed") from exc
+    return _douyin_payload(url, listing, options, input_urls, kind="series")
+
+
+def _parse_douyin_video(
+    url: str, aweme_id: str, options: EngineOptions, input_urls: list[str]
+) -> dict[str, Any] | None:
+    """单集视频：若它属于某部短剧，展开成全集；不是短剧返回 None 交回单条解析。"""
+    try:
+        listing = douyin.fetch_series_for_video(aweme_id, options, config.MAX_COLLECTION_ITEMS)
+    except Exception:
+        return None
+    if not listing or len(listing.get("items") or []) < 2:
+        return None
+    return _douyin_payload(url, listing, options, input_urls, kind="series")
+
+
 
 def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
     try:
@@ -1022,6 +1164,48 @@ def parse_url(text: str, raw_options: dict[str, Any] | None = None) -> dict[str,
             "parse_timeout",
             "解析超时：读取红果短剧目录用了太久，请稍后重试。",
         )
+    # 抖音：主页 / 合集 / 短剧都要靠浏览器读接口；单条视频继续走引擎的 share 页解析。
+    douyin_kind = douyin.classify_url(url)
+    if douyin_kind["kind"] in ("user", "collection"):
+        return _run_with_timeout(
+            lambda: _parse_douyin_listing(url, douyin_kind, options, urls),
+            # 抖音列表靠滚动触发翻页，抓取预算比通用解析超时更长，否则作品一多就被掐断。
+            config.DOUYIN_LIST_TIMEOUT,
+            "parse_timeout",
+            "解析超时：读取抖音"
+            + ("主页" if douyin_kind["kind"] == "user" else "合集")
+            + "用了太久（作品多、网络慢，或页面弹出了安全验证）。请稍后重试，"
+            "或在「解析设置 → 通用 Cookie」填写已登录 douyin.com 的 Cookie。",
+        )
+    if douyin_kind["kind"] == "series":
+        return _run_with_timeout(
+            lambda: _parse_douyin_series(url, douyin_kind["id"], options, urls),
+            config.DOUYIN_LIST_TIMEOUT,
+            "parse_timeout",
+            "解析超时：读取抖音短剧剧集列表用了太久，请稍后重试。",
+        )
+    if douyin_kind["kind"] == "video":
+        # 抖音短剧是按「集」发布的，粘来的往往只是某一集；能展开成全集才是用户要的。
+        # 探测失败或超时都不算错，退回普通单条视频解析。
+        try:
+            expanded = _run_with_timeout(
+                lambda: _parse_douyin_video(url, douyin_kind["id"], options, urls),
+                config.PARSE_TIMEOUT,
+                "parse_timeout",
+                "展开抖音短剧用了太久，请稍后重试。",
+            )
+        except EngineError:
+            expanded = None
+        if expanded:
+            return expanded
+    if douyin_kind["kind"] in ("note", "music"):
+        raise EngineError(
+            "这种抖音链接暂时不支持：图集（/note/）与音乐合集（/music/）没有直接的 mp4 视频流。"
+            "请粘贴单条作品链接（/video/…）、作者主页（/user/…）、合集链接（/collection/…）"
+            "或短剧页（/series/…）。",
+            422,
+            "douyin_unsupported",
+        )
     collection = _resolve_collection(url, options)
 
     cached_items: list[tuple[dict[str, Any], Any | None]] = []
@@ -1152,6 +1336,8 @@ class LazyResolver:
             return self._resolve_tiktok_video(item, work_dir)
         if item.get("source") == _HONGGOO_CLIENT:
             return self._resolve_hongguo(item, work_dir)
+        if item.get("source") == _DOUYIN_CLIENT:
+            return self._resolve_douyin(item, work_dir)
         return resolve_lazy_info(item, self.options, work_dir)
 
     def _resolve_tiktok_video(self, item: dict[str, Any], work_dir: Path) -> Any:
@@ -1292,6 +1478,74 @@ class LazyResolver:
         )
         info.duration = item.get("duration")
         info.hongguo_episode = item.get("episode")
+        return info
+
+    def _resolve_douyin(self, item: dict[str, Any], work_dir: Path) -> Any:
+        """主页 / 合集里的单条作品：先走引擎的 share 页解析，失败再回浏览器读详情接口。"""
+        page_url = str(item.get("page_url") or "")
+        vid = str(item.get("vid") or "").strip()
+        if not page_url and vid:
+            page_url = f"https://www.douyin.com/video/{vid}"
+        if not page_url.startswith(("http://", "https://")):
+            raise EngineError("抖音条目缺少作品链接，请重新解析链接。", 422, "douyin_bad_item")
+        opts = EngineOptions(
+            source="DouyinVideoClient",
+            cookies=self.options.cookies,
+            tiktok_cookies=self.options.tiktok_cookies,
+            hongguo_cookies=self.options.hongguo_cookies,
+            proxy=self.options.proxy,
+            common_only=False,
+        )
+        infos: list[Any] = []
+        try:
+            infos = _make_parser(opts).parsefromurl(page_url) or []
+        except Exception as exc:
+            infos = []
+            last_error = exc
+        else:
+            last_error = None
+        valid = [info for info in infos if getattr(info, "with_valid_download_url", False)]
+        if valid:
+            info = copy.deepcopy(valid[0])
+            if item.get("title"):
+                info.title = item["title"]
+            if item.get("cover"):
+                info.cover_url = item["cover"]
+            if item.get("duration"):
+                info.duration = item["duration"]
+            return info
+        # share 页偶尔不给 ROUTER_DATA（风控或页面改版），退回浏览器读作品详情接口。
+        fresh = ""
+        try:
+            fresh = douyin.resolve_video_url(page_url, self.options)
+        except Exception:
+            fresh = ""
+        if not fresh:
+            errors = [str(getattr(i, "err_msg", "") or "") for i in infos if getattr(i, "err_msg", "")]
+            hint = errors[0][:200] if errors else str(last_error or "")[:200]
+            raise EngineError(
+                f"抖音作品解析失败：{hint or '没有拿到可下载地址，作品可能已删除或需要登录。'}",
+                422,
+                "douyin_video_failed",
+            )
+        VideoInfo = _modules().VideoInfo
+        headers = {"User-Agent": USER_AGENT, "Referer": page_url}
+        if self.options.cookies:
+            headers["Cookie"] = self.options.cookies
+        info = VideoInfo(
+            source="WebMediaGrabber",
+            title=item.get("title") or f"抖音视频 {vid or uuid.uuid4().hex}",
+            download_url=fresh,
+            ext="mp4",
+            save_path=str(Path(work_dir) / f"{vid or uuid.uuid4().hex}.mp4"),
+            identifier=vid,
+            cover_url=item.get("cover"),
+            default_download_headers=headers,
+            download_with_ffmpeg=False,
+            enable_nm3u8dlre=False,
+            download_with_aria2c=False,
+        )
+        info.duration = item.get("duration")
         return info
 
     def close(self) -> None:

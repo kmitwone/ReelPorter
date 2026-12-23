@@ -42,6 +42,12 @@ def clamp_download_workers(value, default: int = 2) -> int:
 
 DOWNLOAD_WORKERS_DEFAULT = clamp_download_workers(os.environ.get("REELPORTER_DOWNLOAD_WORKERS"), 2)
 MAX_PROFILE_ITEMS = 60
+# 抖音主页 / 合集的条目上限只是安全阀，不是业务上限：能拿多少取决于接口翻页和登录状态。
+# 之前这里借用了 MAX_PROFILE_ITEMS(60)，导致主页永远只出 61 条，比平台真实作品数少很多。
+MAX_DOUYIN_LIST_ITEMS = 3000
+# 抖音列表靠滚动触发翻页，预算给足才能翻到后面；engine 侧的等待必须比它更长。
+DOUYIN_LIST_BUDGET = 95.0
+DOUYIN_LIST_TIMEOUT = 130.0
 PARSE_TIMEOUT = float(os.environ.get("REELPORTER_PARSE_TIMEOUT", "75"))
 PARSE_TIMEOUT_GENERIC = float(os.environ.get("REELPORTER_PARSE_TIMEOUT_GENERIC", "120"))
 PARSE_CACHE_TTL = 2 * 60 * 60

@@ -12,6 +12,10 @@
   const BATCH_SIZE = 200;
   // 视频库每页条数。文件会无限增长，不能一次全拉。
   const LIB_PAGE = 60;
+  // 补拉页数上限（60 × 200 = 12000 条），防止库异常大时把浏览器拖死。
+  const MAX_LIB_PAGES = 200;
+  // 一次画多少张卡片。条数再多也只是少画几张，总数和全选仍按真实条数走。
+  const LIB_RENDER_STEP = 120;
 
   const ICONS = {
     download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -50,6 +54,7 @@
     libQuery: "",
     libSort: "recent",
     libTotal: 0,
+    libShow: LIB_RENDER_STEP,
   };
 
   /* ------------------------------ Helpers ------------------------------ */
@@ -732,7 +737,9 @@
     // 真实总数来自平台（total_episodes），列表条数只是"已加载"。上千集的剧
     // 也不会显示成"共 300 集"，数量永远不丢。
     const trueTotal = trueEpisodeTotal(parsed);
-    const loadedNote = trueTotal > parsed.items.length ? `（已加载 ${parsed.items.length} 集）` : "";
+    // 短剧按「集」算，主页 / 合集按「个视频」算，不然会出现「已加载 21 集」这种奇怪说法。
+    const listUnit = parsed.items.some((item) => item.episode) ? "集" : "个视频";
+    const loadedNote = trueTotal > parsed.items.length ? `（已加载 ${parsed.items.length} ${listUnit}）` : "";
     $("#resultSummary").textContent = multiGroup
       ? `多剧解析 · 共 ${collectionCount} 部剧 / ${trueTotal} 集${summaryTail}`
       : isMulti
@@ -1572,15 +1579,33 @@
   /* ------------------------------ Library ------------------------------ */
   async function loadFiles(showToast = false, append = false) {
     try {
-      const offset = append ? state.files.length : 0;
-      const params = new URLSearchParams({ limit: String(LIB_PAGE), offset: String(offset) });
-      if (state.libQuery) params.set("q", state.libQuery);
-      if (state.libSort) params.set("sort", state.libSort);
-      const data = await api(`/api/files?${params.toString()}`);
-      const incoming = data.files || [];
-      state.libTotal = Number(data.total) || incoming.length;
-      state.files = append ? state.files.concat(incoming) : incoming;
+      const start = append ? state.files.length : 0;
+      let collected = append ? state.files.slice() : [];
+      let total = 0;
+      let offset = start;
+      let guard = 0;
+      const buildParams = (off) => {
+        const params = new URLSearchParams({ limit: String(LIB_PAGE), offset: String(off) });
+        if (state.libQuery) params.set("q", state.libQuery);
+        if (state.libSort) params.set("sort", state.libSort);
+        return params;
+      };
+      // 后端每页最多 LIB_PAGE 条，但库里可能更多：一直补拉到「已取条数 >= 总数」，
+      // 否则列表条数会小于统计卡片里的真实总数（例如 70 条只显示 60 条）。
+      while (guard < MAX_LIB_PAGES) {
+        const data = await api(`/api/files?${buildParams(offset).toString()}`);
+        const incoming = data.files || [];
+        total = Number(data.total) || 0;
+        if (!incoming.length) break;
+        collected = collected.concat(incoming);
+        offset += incoming.length;
+        guard += 1;
+        if (collected.length >= total) break;
+      }
+      state.libTotal = total || collected.length;
+      state.files = collected;
       if (!append) {
+        state.libShow = LIB_RENDER_STEP;
         const valid = new Set(state.files.map((f) => f.id));
         state.libSelection = new Set([...state.libSelection].filter((id) => valid.has(id)));
       }
@@ -1611,9 +1636,21 @@
     });
 
     grid.innerHTML = "";
-    files.forEach((file) => grid.appendChild(buildLibraryCard(file)));
-    if (files.length < total) {
-      const more = el("button", "btn ghost grid-more", `加载更多（已显示 ${files.length} / ${total}）`);
+    // 只画一部分卡片：条数上千时全部画会卡住页面，但总数与全选仍按真实条数算。
+    const shown = files.slice(0, Math.max(state.libShow, LIB_RENDER_STEP));
+    shown.forEach((file) => grid.appendChild(buildLibraryCard(file)));
+    if (shown.length < files.length) {
+      const more = el("button", "btn ghost grid-more", `显示更多（已显示 ${shown.length} / ${files.length}）`);
+      more.type = "button";
+      more.id = "libLoadMore";
+      more.addEventListener("click", () => {
+        state.libShow += LIB_RENDER_STEP;
+        renderFiles();
+      });
+      grid.appendChild(more);
+    } else if (files.length < total) {
+      // 极端情况：库里条数超过补拉上限，还没取全，点一下继续向后取。
+      const more = el("button", "btn ghost grid-more", `加载更多（已取 ${files.length} / ${total}）`);
       more.type = "button";
       more.id = "libLoadMore";
       more.addEventListener("click", () => {
@@ -1699,7 +1736,8 @@
 
   function updateLibrarySelectionUI() {
     const count = state.libSelection.size;
-    const total = state.files.length;
+    // 分母要用真实总数，否则库里有 70 条时只会显示「已选 0 / 60 项」。
+    const total = Math.max(Number(state.libTotal) || 0, state.files.length);
     const all = total > 0 && count === total;
     const some = count > 0 && count < total;
     const selectAll = $("#libSelectAll");
