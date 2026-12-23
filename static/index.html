@@ -39,6 +39,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 17h14M9 4v6M15 14v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="7" r="2" fill="var(--bg-panel)"/><circle cx="15" cy="17" r="2" fill="var(--bg-panel)"/></svg>
           解析设置
         </button>
+        <button class="text-btn update-entry" id="openUpdate" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6m0 0-4.5 4.5M12 6l4.5 4.5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          版本与更新 <code class="side-version" id="sideVersion">-</code>
+        </button>
         <p class="side-note">仅下载你有权保存的内容。</p>
       </div>
     </aside>
@@ -289,6 +293,27 @@
       <button class="btn primary" id="saveOptions" type="button">保存设置</button>
     </div>
   </aside>
+
+  <!-- Update panel -->
+  <div class="modal" id="updateModal" hidden role="dialog" aria-modal="true" aria-labelledby="updateTitle">
+    <div class="modal-backdrop" data-close-update></div>
+    <div class="update-panel">
+      <div class="update-panel-head">
+        <h3 id="updateTitle">版本与更新</h3>
+        <button class="icon-btn" type="button" data-close-update aria-label="关闭更新面板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg></button>
+      </div>
+      <div class="update-panel-body">
+        <div class="update-current">当前版本 <code id="curVersion">-</code></div>
+        <button class="btn primary" id="checkUpdate" type="button">检查更新</button>
+        <div class="update-result" id="updateResult" hidden>
+          <p class="update-line" id="updateLine"></p>
+          <pre class="update-notes" id="updateNotes" hidden></pre>
+          <button class="btn primary" id="applyUpdate" type="button" hidden>立即更新并重启</button>
+          <p class="update-progress" id="updateProgress" hidden></p>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Video preview -->
   <div class="modal" id="playerModal" hidden role="dialog" aria-modal="true" aria-labelledby="playerTitle">

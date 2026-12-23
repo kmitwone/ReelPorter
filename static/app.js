@@ -180,6 +180,10 @@
     try {
       const data = await api("/api/health");
       state.health = data;
+      const verEl = $("#curVersion");
+      if (verEl) verEl.textContent = data.version ? `v${data.version}` : "-";
+      const sideVerEl = $("#sideVersion");
+      if (sideVerEl) sideVerEl.textContent = data.version ? `v${data.version}` : "-";
       const eng = data.engine || {};
       const chip = $("#engineChip");
       chip.classList.toggle("is-error", !eng.ready);
@@ -340,6 +344,126 @@
     }
     closeSettings();
     toast("解析设置已保存", "success");
+  }
+
+  /* ------------------------------ App update ------------------------------ */
+  let updatePollTimer = null;
+
+  function setUpdateStatus(text, isError = false) {
+    const line = $("#updateLine");
+    line.textContent = text || "";
+    line.classList.toggle("is-error", Boolean(isError));
+    $("#updateResult").hidden = !text;
+  }
+
+  async function checkUpdate() {
+    const btn = $("#checkUpdate");
+    btn.disabled = true;
+    btn.textContent = "检查中…";
+    $("#applyUpdate").hidden = true;
+    $("#updateNotes").hidden = true;
+    $("#updateProgress").hidden = true;
+    setUpdateStatus("正在检查最新版本…");
+    try {
+      const info = await api("/api/update/check?force=1");
+      if (!info.has_update) {
+        setUpdateStatus(`已是最新版本 v${info.current}`);
+        return;
+      }
+      setUpdateStatus(`发现新版本 v${info.latest}（当前 v${info.current}）`);
+      if (info.notes) {
+        const notes = $("#updateNotes");
+        notes.textContent = info.notes;
+        notes.hidden = false;
+      }
+      if (info.can_apply) {
+        const applyBtn = $("#applyUpdate");
+        applyBtn.textContent = `立即更新到 v${info.latest}`;
+        applyBtn.hidden = false;
+      } else {
+        setUpdateStatus(
+          `发现新版本 v${info.latest}（当前 v${info.current}）：${info.apply_reason || "当前环境不支持自动更新"}`,
+          false
+        );
+      }
+    } catch (err) {
+      setUpdateStatus(`检查更新失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "检查更新";
+    }
+  }
+
+  async function applyUpdate() {
+    if (!window.confirm("将下载新版本并重启应用。正在运行的任务会阻止更新，确定继续吗？")) return;
+    const btn = $("#applyUpdate");
+    btn.disabled = true;
+    const progress = $("#updateProgress");
+    progress.hidden = false;
+    progress.textContent = "正在开始下载…";
+    try {
+      await api("/api/update/download", { method: "POST" });
+      pollUpdate();
+    } catch (err) {
+      progress.textContent = `更新失败：${err.message}`;
+      btn.disabled = false;
+    }
+  }
+
+  function pollUpdate() {
+    if (updatePollTimer) clearTimeout(updatePollTimer);
+    const progress = $("#updateProgress");
+    updatePollTimer = setTimeout(async () => {
+      try {
+        const st = await api("/api/update/status");
+        if (st.phase === "error") {
+          progress.textContent = `更新失败：${st.error || st.message || "未知错误"}`;
+          $("#applyUpdate").disabled = false;
+          return;
+        }
+        if (st.phase === "ready") {
+          progress.textContent = "更新包已就绪，正在应用并重启…";
+          await installUpdate();
+          return;
+        }
+        const pct = Math.round(st.progress || 0);
+        progress.textContent = st.message ? `${st.message}（${pct}%）` : `正在准备更新…（${pct}%）`;
+        pollUpdate();
+      } catch (err) {
+        progress.textContent = `读取更新状态失败：${err.message}`;
+        pollUpdate();
+      }
+    }, 700);
+  }
+
+  async function installUpdate() {
+    const progress = $("#updateProgress");
+    try {
+      await api("/api/update/install", { method: "POST" });
+    } catch (err) {
+      progress.textContent = `无法应用更新：${err.message}`;
+      $("#applyUpdate").disabled = false;
+      return;
+    }
+    progress.textContent = "正在重启应用，请稍候…";
+    await waitForRestart();
+  }
+
+  async function waitForRestart() {
+    const progress = $("#updateProgress");
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const start = Date.now();
+    while (Date.now() - start < 120000) {
+      try {
+        const health = await api("/api/health");
+        if (health && health.ok) {
+          location.reload();
+          return;
+        }
+      } catch (_) { /* still restarting */ }
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    progress.textContent = "等待重启超时，请手动刷新页面。";
   }
 
   /* ------------------------------ URL queue ------------------------------ */
@@ -1687,6 +1811,14 @@
     document.body.style.overflow = "";
   }
 
+  function openUpdate() {
+    $("#updateModal").hidden = false;
+  }
+
+  function closeUpdate() {
+    $("#updateModal").hidden = true;
+  }
+
   /* ------------------------------ Events ------------------------------ */
   function bindEvents() {
     $$(".nav-btn").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
@@ -1756,9 +1888,13 @@
     });
 
     $("#openSettings").addEventListener("click", openSettings);
+    $("#openUpdate").addEventListener("click", openUpdate);
+    $$("[data-close-update]").forEach((node) => node.addEventListener("click", closeUpdate));
     $("#closeSettings").addEventListener("click", closeSettings);
     $("#settingsOverlay").addEventListener("click", closeSettings);
     $("#saveOptions").addEventListener("click", saveSettings);
+    $("#checkUpdate").addEventListener("click", checkUpdate);
+    $("#applyUpdate").addEventListener("click", applyUpdate);
     $("#resetOptions").addEventListener("click", () => {
       state.settings = { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "" };
       persistSettings();
@@ -1806,6 +1942,7 @@
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       if (!$("#playerModal").hidden) closePlayer();
+      else if (!$("#updateModal").hidden) closeUpdate();
       else if ($("#settingsDrawer").classList.contains("is-open")) closeSettings();
     });
   }

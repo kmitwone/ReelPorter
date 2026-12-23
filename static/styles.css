@@ -108,6 +108,8 @@ svg { display: block; }
 }
 .text-btn svg { width: 18px; height: 18px; }
 .text-btn:hover { background: rgba(255, 255, 255, .07); color: #fff; }
+.update-entry { justify-content: flex-start; }
+.update-entry .side-version { margin-left: auto; font-size: 11px; font-family: var(--font-mono); color: #9db3a8; background: rgba(255, 255, 255, .08); padding: 1px 6px; border-radius: 6px; }
 .side-note { margin: 6px 4px 0; font-size: 11.5px; color: #789188; line-height: 1.5; }
 
 .main { flex: 1; min-width: 0; margin-left: var(--sidebar-w); padding: 0 40px 64px; max-width: 1340px; }
@@ -525,6 +527,20 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .env-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
 .env-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 11px; border-radius: 10px; background: #f3efe7; font-size: 12px; }
 .env-list li span { color: #59665f; font-weight: 600; }
+
+/* App update box in the settings drawer */
+.update-box { display: flex; flex-direction: column; gap: 10px; }
+.update-panel { position: relative; width: min(520px, 100%); background: var(--bg-panel); border-radius: 20px; box-shadow: var(--shadow-l); overflow: hidden; color: var(--ink); }
+.update-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+.update-panel-head h3 { margin: 0; font-size: 16px; }
+.update-panel-body { padding: 16px 20px 20px; display: flex; flex-direction: column; gap: 12px; }
+.update-current { font-size: 12.5px; color: var(--ink-2); font-weight: 600; }
+.update-current code { background: #f3efe7; padding: 2px 7px; border-radius: 6px; font-size: 12px; font-family: var(--font-mono); }
+.update-result { display: flex; flex-direction: column; gap: 8px; }
+.update-line { margin: 0; font-size: 12.5px; color: var(--ink); font-weight: 600; line-height: 1.5; }
+.update-line.is-error { color: var(--red); }
+.update-notes { margin: 0; padding: 10px 12px; max-height: 180px; overflow: auto; background: #f3efe7; border-radius: 10px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; color: #59665f; font-family: var(--font-sans); }
+.update-progress { margin: 0; font-size: 12px; color: var(--ink-2); line-height: 1.5; }
 .env-list li code { font-family: var(--font-mono); font-size: 10.5px; color: #6f7973; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; }
 .env-list li.is-missing code { color: #a8957e; }
 .drawer-foot { margin: 16px 0 0; font-size: 11.5px; line-height: 1.75; color: var(--muted); }

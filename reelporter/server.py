@@ -10,7 +10,7 @@ from pathlib import Path
 
 from flask import Flask, after_this_request, jsonify, request, send_file, send_from_directory
 
-from . import __version__, config, db, engine
+from . import __version__, config, db, engine, updater
 from .jobs import JobManager
 
 logger = logging.getLogger("reelporter.server")
@@ -167,6 +167,37 @@ def create_app(manager: JobManager | None = None) -> Flask:
             workers = job_manager.set_download_workers(body.get("download_workers"))
             db.set_setting("download_workers", str(workers))
         return jsonify({"ok": True, **_settings_payload()})
+
+    # ---- 自动更新 ----
+    @app.get("/api/update/check")
+    def update_check():
+        force = str(request.args.get("force") or "").lower() in ("1", "true", "yes")
+        try:
+            info = updater.check_latest(force=force)
+        except updater.UpdateError as exc:
+            raise engine.EngineError(exc.message, 502, exc.code) from exc
+        return jsonify({"ok": True, **info})
+
+    @app.post("/api/update/download")
+    def update_download():
+        try:
+            state = updater.start_download()
+        except updater.UpdateError as exc:
+            raise engine.EngineError(exc.message, 409 if exc.code == "busy" else 400, exc.code) from exc
+        return jsonify({"ok": True, "status": state})
+
+    @app.get("/api/update/status")
+    def update_status():
+        return jsonify({"ok": True, **updater.status()})
+
+    @app.post("/api/update/install")
+    def update_install():
+        try:
+            result = updater.apply_update()
+        except updater.UpdateError as exc:
+            status_code = 409 if exc.code in ("busy_jobs", "not_ready", "busy") else 400
+            raise engine.EngineError(exc.message, status_code, exc.code) from exc
+        return jsonify({"ok": True, **result})
 
     @app.post("/api/parse")
     def parse():
