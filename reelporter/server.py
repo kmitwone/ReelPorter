@@ -177,6 +177,13 @@ def create_app(manager: JobManager | None = None) -> Flask:
             "active_downloads": job_manager.active_downloads(),
             "download_workers_min": config.DOWNLOAD_WORKERS_MIN,
             "download_workers_max": config.DOWNLOAD_WORKERS_MAX,
+            # 单任务内部并发：一个任务里同时下几集，与上面的任务级并发互不影响。
+            "item_workers": job_manager.item_workers(),
+            "item_workers_min": config.DOWN_ITEM_WORKERS_MIN,
+            "item_workers_max": config.DOWN_ITEM_WORKERS_MAX,
+            "range_connections": config.RANGE_CONNECTIONS_DEFAULT,
+            "range_connections_min": config.RANGE_CONNECTIONS_MIN,
+            "range_connections_max": config.RANGE_CONNECTIONS_MAX,
         }
 
     @app.after_request
@@ -243,6 +250,12 @@ def create_app(manager: JobManager | None = None) -> Flask:
         if "download_workers" in body:
             workers = job_manager.set_download_workers(body.get("download_workers"))
             db.set_setting("download_workers", str(workers))
+        if "item_workers" in body:
+            workers = job_manager.set_item_workers(body.get("item_workers"))
+            db.set_setting("item_workers", str(workers))
+        if "range_connections" in body:
+            conns = job_manager.set_range_connections(body.get("range_connections"))
+            db.set_setting("range_connections", str(conns))
         return jsonify({"ok": True, **_settings_payload()})
 
     # ---- 自动更新 ----
@@ -357,8 +370,11 @@ def create_app(manager: JobManager | None = None) -> Flask:
             offset = 0
         query = (request.args.get("q") or "").strip()
         sort = request.args.get("sort") or "recent"
+        # 列视频库前先和磁盘对一次账：用户在资源管理器里移走或删掉的文件，
+        # 不应该继续占着库里的位置。2 秒内的重复请求复用上一次结果。
+        removed = db.reconcile_files(config.DOWNLOAD_DIR, min_interval=2.0)["removed"]
         data = db.list_files(limit=limit, offset=offset, query=query, sort=sort)
-        return jsonify({"ok": True, **data})
+        return jsonify({"ok": True, "removed": removed, **data})
 
     @app.get("/api/files/<file_id>/stream")
     def stream_file(file_id: str):
@@ -366,8 +382,11 @@ def create_app(manager: JobManager | None = None) -> Flask:
         if not record:
             raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
         path = Path(record["path"])
-        if not path.exists() or not path.is_file() or not _is_within(path, config.DOWNLOAD_DIR):
-            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        if not path.exists() or not path.is_file():
+            db.reconcile_file(file_id)
+            raise engine.EngineError("文件已不在磁盘上，已从视频库移除。", 404, "file_missing")
+        if not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件不在下载目录内，已拒绝访问。", 403, "file_outside")
         return send_file(
             path,
             as_attachment=False,
@@ -383,8 +402,11 @@ def create_app(manager: JobManager | None = None) -> Flask:
         if not record:
             raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
         path = Path(record["path"])
-        if not path.exists() or not path.is_file() or not _is_within(path, config.DOWNLOAD_DIR):
-            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        if not path.exists() or not path.is_file():
+            db.reconcile_file(file_id)
+            raise engine.EngineError("文件已不在磁盘上，已从视频库移除。", 404, "file_missing")
+        if not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件不在下载目录内，已拒绝访问。", 403, "file_outside")
         return send_file(
             path,
             as_attachment=True,
@@ -401,8 +423,11 @@ def create_app(manager: JobManager | None = None) -> Flask:
         if not record:
             raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
         path = Path(record["path"])
-        if not path.exists() or not _is_within(path, config.DOWNLOAD_DIR):
-            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        if not path.exists() or not path.is_file():
+            db.reconcile_file(file_id)
+            raise engine.EngineError("文件已不在磁盘上，已从视频库移除。", 404, "file_missing")
+        if not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件不在下载目录内，已拒绝访问。", 403, "file_outside")
         _reveal_in_file_manager(path)
         return jsonify({"ok": True, "path": str(path), "folder": str(path.parent)})
 

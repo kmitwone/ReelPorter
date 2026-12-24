@@ -159,6 +159,111 @@ def cookie_for(options) -> str:
     ).strip()
 
 
+# 红果的登录态是一整套 ByteDance passport 票据。关键在于：下面的核心字段里，
+# sid_guard / uid_tt / sid_tt / sessionid_ss 全部是 httpOnly —— 按设计对 JavaScript 不可见，
+# 所以浏览器 Console 里敲 document.cookie 一条都拿不到。只带剩下那些脚本可见的字段
+# （passport_csrf_token、ttwid、s_v_web_id、s_mh 之类），服务端就当匿名处理，
+# 播放页只渲染前几集免费预览的分集 ID，其余集数一律没有 vid。
+_COOKIE_CORE = (
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "sid_tt",
+    "sessionid_ss",
+    "sessionid",
+)
+
+
+def _cookie_pairs(cookie: str) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for chunk in (cookie or "").split(";"):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, value = chunk.split("=", 1)
+        name = name.strip()
+        # 从 DevTools 整行复制时经常把行首的 “Cookie:” 也带进来，它不是字段名。
+        if name.lower() == "cookie":
+            continue
+        pairs[name] = value
+    return pairs
+
+
+def diagnose_cookie(cookie: str) -> dict[str, Any]:
+    """判断这份 Cookie 能不能当登录态用，并给出可以照着做的修复方式。
+
+    reason 取值：
+      ok          有足够的 httpOnly 票据，登录态成立
+      no_httponly 只有脚本可见字段，没有登录票据（典型是从 document.cookie 复制的）
+      json        粘的是扩展导出的 JSON，不是浏览器实际发送的 Cookie 头
+      missing     有部分票据但不完整，服务端仍按匿名处理
+      malformed   没有任何 k=v 项，多半复制时被截断
+      empty       没填
+    """
+    raw = str(cookie or "")
+    if not raw.strip():
+        return {"ok": False, "reason": "empty", "pairs": 0, "missing": list(_COOKIE_CORE), "hint": ""}
+
+    # 扩展（如 EditThisCookie / Cookie-Editor）导出的 JSON 是最常见的一种填错。
+    stripped = raw.lstrip()
+    if stripped[:1] in ("[", "{") and '"name"' in stripped:
+        return {
+            "ok": False,
+            "reason": "json",
+            "pairs": 0,
+            "missing": list(_COOKIE_CORE),
+            "hint": (
+                "填进来的是 Cookie 扩展导出的 JSON，不是浏览器实际发出的 Cookie 头。"
+                "工具会把它原样塞进请求头，服务端读不到任何字段，等于没有登录。"
+                "请改成从 Network 面板复制 Cookie 整行。"
+            ),
+        }
+
+    pairs = _cookie_pairs(raw)
+    if not pairs:
+        return {
+            "ok": False,
+            "reason": "malformed",
+            "pairs": 0,
+            "missing": list(_COOKIE_CORE),
+            "hint": "这份 Cookie 里没有任何 k=v 形式的字段，检查是不是复制时被截断了。",
+        }
+
+    missing = [name for name in _COOKIE_CORE if name not in pairs]
+    tickets = [name for name in _COOKIE_CORE if name in pairs]
+
+    if not tickets:
+        return {
+            "ok": False,
+            "reason": "no_httponly",
+            "pairs": len(pairs),
+            "missing": missing,
+            "hint": (
+                f"这份 Cookie 有 {len(pairs)} 个字段，但一条登录票据都没有（缺 "
+                + "、".join(_COOKIE_CORE)
+                + "）。它的来源基本可以确定是浏览器 Console 里的 document.cookie ——"
+                "这些字段都是 httpOnly，按设计对 JavaScript 不可见，复制不出来。"
+                "正确做法：打开 hongguoduanju.com 并确认右上角显示已登录 → F12 打开 Network → "
+                "点本站任意一个请求 → 在 Request Headers 里找到 Cookie 整行复制。"
+            ),
+        }
+
+    if len(tickets) < 2:
+        return {
+            "ok": False,
+            "reason": "missing",
+            "pairs": len(pairs),
+            "missing": missing,
+            "hint": (
+                f"登录票据不完整：有 {len(pairs)} 个字段，但核心票据只凑到 {len(tickets)} 个（缺 "
+                + "、".join(missing)
+                + "）。服务端会按匿名处理。请重新复制完整的 Cookie 整行。"
+            ),
+        }
+
+    return {"ok": True, "reason": "ok", "pairs": len(pairs), "missing": missing, "hint": ""}
+
+
 def resolve_media_url(vid: str, series_id: str = "", options=None) -> str:
     """Ask the web player's play-info API for the signed CDN URL of one episode.
 
@@ -306,6 +411,20 @@ def _extract_vid_list(html: str) -> list[str]:
     return re.findall(r'"(v\d_[A-Za-z0-9_\-]+)"', m.group(1))
 
 
+def _page_flag(html: str, key: str) -> bool | None:
+    """读页面里的布尔开关。红果有时包成 {"val": true}，有时直接给裸值。"""
+    m = re.search(r'"%s"\s*:\s*\{\s*"val"\s*:\s*(true|false)' % key, html)
+    if not m:
+        m = re.search(r'"%s"\s*:\s*(true|false)' % key, html)
+    return None if not m else m.group(1) == "true"
+
+
+def _auth_state(html: str) -> str:
+    """播放页对当前请求的判定：authenticated 已登录 / guest 游客。"""
+    m = re.search(r'"pcPlaybackAuthState"\s*:\s*"([^"]*)"', html)
+    return m.group(1).strip().lower() if m else ""
+
+
 def fetch_catalog(series_id: str, options) -> dict[str, Any]:
     """Fetch the player page and the detail page, then merge into one episode list."""
     pages: list[str] = []
@@ -433,5 +552,9 @@ def fetch_catalog(series_id: str, options) -> dict[str, Any]:
         "description": description,
         "total": total,
         "playable": playable,
+        # 服务端对这次请求的判定。匿名态 pcPlaybackAuthState=guest 且没有 unlock 字段；
+        # 登录但被限量的账号仍然是 authenticated，只是 pc_login_unlock_all_episodes 变成 false。
+        "unlock_all": _page_flag(player_html, "pc_login_unlock_all_episodes"),
+        "auth_state": _auth_state(player_html),
         "episodes": episodes,
     }

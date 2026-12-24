@@ -9,7 +9,7 @@ import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,111 @@ class _DbCancelFlag:
 
     def is_set(self) -> bool:
         return db.is_cancel_requested(self.job_id)
+
+
+class _Cancellation:
+    """取消信号：后台每 0.5 秒查一次数据库，下载线程只读内存标志。
+
+    下载线程要按 chunk 判断是否取消（16MB 分片有几十上百次），直接查库一次约 6ms，
+    叠加到下载主循环里等于凭空多出几秒；并发时这些读还会和写抢同一把锁。
+    """
+
+    def __init__(self, job_id: str, interval: float = 0.5):
+        self._job_id = job_id
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._watch, name="reelporter-cancel", daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(0.5):
+            try:
+                if db.is_cancel_requested(self._job_id):
+                    self._event.set()
+                    return
+            except Exception:  # pragma: no cover - 查库失败不该阻断下载
+                logger.debug("检查取消状态失败", exc_info=True)
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def set(self) -> None:
+        self._event.set()
+
+    def close(self) -> None:
+        self._stop.set()
+
+
+class _ProgressSink:
+    """把高频进度回调留在内存里，每 0.4 秒合并写一次库。
+
+    实测单条 update_job 约 100ms（新建连接 + commit + 抢写锁），
+    三路并发每 0.3 秒写一次，下载线程会成片堵在锁上，总耗时翻了约 6 倍。
+    """
+
+    def __init__(
+        self,
+        job_id: str,
+        total: int,
+        *,
+        progress_base: float,
+        progress_span: float,
+        stage_prefix: str,
+        interval: float = 0.4,
+    ):
+        self._job_id = job_id
+        self._total = max(1, int(total))
+        self._base = progress_base
+        self._span = progress_span
+        self._prefix = stage_prefix
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[float, str]] = {}
+        self._note = ""
+        self._dirty = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="reelporter-progress", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(0.4):
+            try:
+                self.flush()
+            except Exception:  # pragma: no cover - 落盘失败不该杀掉任务
+                logger.debug("进度落盘失败", exc_info=True)
+
+    def push(self, item_id: str, value: float, text: str, title: str) -> None:
+        with self._lock:
+            self._items[item_id] = (min(max(value, 0.0), 0.999), text)
+            self._note = f"{title} · {text}"
+            self._dirty = True
+
+    def note(self, text: str, title: str) -> None:
+        with self._lock:
+            self._note = f"{title} · {text}"
+            self._dirty = True
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._dirty:
+                return
+            self._dirty = False
+            entries = [(iid, v, t) for iid, (v, t) in self._items.items()]
+            note = self._note
+        aggregate = sum(v for _, v, _ in entries)
+        finished = sum(1 for _, v, _ in entries if v >= 0.999)
+        fields: dict[str, Any] = {
+            "progress": min(self._base + self._span, self._base + (aggregate / self._total) * self._span),
+            "stage": f"{self._prefix} {finished}/{self._total}",
+        }
+        if note:
+            fields["message"] = note
+        db.flush_progress(self._job_id, fields, entries)
+
+    def close(self) -> None:
+        # 只停线程，不再补写进度：收尾时调用方会写最终状态，
+        # 这里再 flush 一次反而会把 progress 从 1.0 覆盖回 0.999。
+        self._stop.set()
+        self._thread.join(timeout=1)
 
 
 def _safe_filename(title: str, fallback: str = "合集") -> str:
@@ -85,6 +190,32 @@ class JobManager:
         self._dl_target = config.clamp_download_workers(
             db.get_setting("download_workers", str(config.DOWNLOAD_WORKERS_DEFAULT))
         )
+        # 单任务内部并发（同时下几集）：与上面的任务级并发互不影响。
+        self._item_workers = config.clamp_item_workers(
+            db.get_setting("item_workers", str(config.DOWN_ITEM_WORKERS_DEFAULT))
+        )
+        # 单文件分片连接数（把一集切成几段并行下）。
+        self._range_connections = config.clamp_range_connections(
+            db.get_setting("range_connections", str(config.RANGE_CONNECTIONS_DEFAULT))
+        )
+
+    # ---- 单任务内并发 ----
+    def item_workers(self) -> int:
+        """当前生效的单任务并发分集数。"""
+        return self._item_workers
+
+    def set_item_workers(self, value: Any) -> int:
+        """调整单任务内并发分集数，返回收敛后的值。只影响之后启动的任务。"""
+        self._item_workers = config.clamp_item_workers(value, self._item_workers)
+        return self._item_workers
+
+    def range_connections(self) -> int:
+        """当前生效的单文件分片连接数。"""
+        return self._range_connections
+
+    def set_range_connections(self, value: Any) -> int:
+        self._range_connections = config.clamp_range_connections(value, self._range_connections)
+        return self._range_connections
 
     # ---- 下载并发闸门 ----
     def download_workers(self) -> int:
@@ -337,54 +468,127 @@ class JobManager:
         assert record is not None
         return record
 
+    def _fetch_episodes(
+        self,
+        job_id: str,
+        items: list[dict[str, Any]],
+        work_dir: Path,
+        options: engine.EngineOptions,
+        resolver: engine.LazyResolver,
+        *,
+        progress_base: float,
+        progress_span: float,
+        stage_prefix: str,
+        done_label: str,
+        index_base: int = 1,
+        register: bool = True,
+    ) -> tuple[dict[int, Path], list[str], list[str], bool]:
+        """并发下载一组分集。
+
+        并发度取「单任务并发数」设置（任务级并发只决定同时跑几个任务，管不到这里）。
+        进度按「所有分集的进度之和 / 总数」聚合，所以并发下总进度仍然单调增长。
+        返回 (按序号排列的产物路径, 文件 id 列表, 错误信息列表, 是否被取消)。
+        """
+        total = len(items)
+        if total == 0:
+            return {}, [], [], False
+        workers = max(1, min(int(options.item_workers or self.item_workers()), total))
+        paths: dict[int, Path] = {}
+        file_ids: list[str] = []
+        errors: list[str] = []
+        state = threading.Lock()
+        cancelled = _Cancellation(job_id)
+        sink = _ProgressSink(
+            job_id,
+            total,
+            progress_base=progress_base,
+            progress_span=progress_span,
+            stage_prefix=stage_prefix,
+        )
+
+        def report(value: float, text: str, item: dict[str, Any]) -> None:
+            # 只更新内存；落库交给 _ProgressSink 的后台线程每 0.4 秒合并写一次。
+            if value < 0:
+                sink.note(text, item["title"])
+                return
+            sink.push(item["id"], value, text, item["title"])
+
+        def worker(index: int, item: dict[str, Any]) -> None:
+            if cancelled.is_set():
+                db.update_item(item["id"], status="cancelled", message="任务已取消")
+                return
+            preparing = "正在获取播放地址" if item.get("source") in ("TikTokShortDramaClient", "TikTokVideoClient") else "准备下载"
+            db.update_item(item["id"], status="running", progress=0, message=preparing, error="")
+            try:
+                if item.get("info_blob"):
+                    info = pickle.loads(item["info_blob"])
+                else:
+                    info = resolver.resolve(item, work_dir)
+                output = engine.download_one(
+                    info,
+                    item,
+                    index + index_base,
+                    work_dir,
+                    options,
+                    lambda value, text, _item=item: report(value, text, _item),
+                    cancelled.is_set,
+                )
+                size_mb = output.stat().st_size / 1048576
+                if register:
+                    record = self._register_file(job_id, output, kind="video", title=item["title"], item_id=item["id"])
+                    with state:
+                        file_ids.append(record["id"])
+                with state:
+                    paths[index] = output
+                db.update_item(item["id"], status="completed", progress=1, message=f"{done_label} · {size_mb:.1f} MB", error="")
+            except Exception as exc:
+                if getattr(exc, "code", "") == "item_cancelled" or cancelled.is_set():
+                    cancelled.set()
+                    db.update_item(item["id"], status="cancelled", message="任务已取消")
+                    return
+                logger.exception("Download item failed: %s", item["title"])
+                message = self._finish_item_failure(item["id"], exc)
+                with state:
+                    errors.append(message)
+
+        # 所有分集一次性投递到线程池，由 workers 决定真正同时跑几个。
+        # 取消时未开始的条目会在线程池里立即返回，不会继续消耗下载连接。
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="reelporter-item") as pool:
+                futures = [pool.submit(worker, index, item) for index, item in enumerate(items)]
+                for future in as_completed(futures):
+                    future.result()
+
+            done = len(paths)
+            db.update_job(
+                job_id,
+                done_items=done,
+                progress=min(progress_base + progress_span, progress_base + (done / total) * progress_span),
+            )
+        finally:
+            sink.close()
+            cancelled.close()
+        return paths, file_ids, errors, cancelled.is_set()
+
     def _run_download(self, job: dict[str, Any], items: list[dict[str, Any]], options: engine.EngineOptions, resolver: engine.LazyResolver) -> None:
         job_id = job["id"]
         job_dir = _job_dir(job)
         job_dir.mkdir(parents=True, exist_ok=True)
         total = len(items)
-        done = 0
-        file_ids: list[str] = []
-        errors: list[str] = []
-        cancelled = False
-
-        for idx, item in enumerate(items):
-            if db.is_cancel_requested(job_id):
-                cancelled = True
-                db.update_item(item["id"], status="cancelled", message="任务已取消")
-                continue
-            preparing = "正在获取播放地址" if item.get("source") in ("TikTokShortDramaClient", "TikTokVideoClient") else "准备下载"
-            db.update_item(item["id"], status="running", progress=0, message=preparing, error="")
-            db.update_job(
-                job_id,
-                stage=f"正在下载 {idx + 1}/{total}",
-                message=item["title"],
-                progress=max(1.0, (idx / total) * 94 + 2),
-            )
-
-            def on_progress(value: float, text: str, *, _item=item, _idx=idx):
-                db.update_item(_item["id"], progress=value, message=text)
-                if value < 0:
-                    db.update_job(job_id, message=f"{_item['title']} · {text}")
-                else:
-                    job_progress = ((_idx + min(max(value, 0.0), 0.99)) / total) * 94 + 2
-                    db.update_job(job_id, progress=min(96.0, job_progress), message=f"{_item['title']} · {text}")
-
-            try:
-                if item.get("info_blob"):
-                    info = pickle.loads(item["info_blob"])
-                else:
-                    info = resolver.resolve(item, job_dir)
-                output = engine.download_one(info, item, idx + 1, job_dir, options, on_progress, lambda: db.is_cancel_requested(job_id))
-                meta = engine.probe_media(output)
-                record = self._register_file(job_id, output, kind="video", title=item["title"], item_id=item["id"], meta=meta)
-                file_ids.append(record["id"])
-                done += 1
-                size_mb = output.stat().st_size / 1048576
-                db.update_item(item["id"], status="completed", progress=1, message=f"已完成 · {size_mb:.1f} MB", error="")
-            except Exception as exc:
-                logger.exception("Download item failed: %s", item["title"])
-                errors.append(self._finish_item_failure(item["id"], exc))
-            db.update_job(job_id, done_items=done, progress=min(97.0, ((idx + 1) / total) * 94 + 2))
+        paths, file_ids, errors, cancelled = self._fetch_episodes(
+            job_id,
+            items,
+            job_dir,
+            options,
+            resolver,
+            progress_base=2.0,
+            progress_span=94.0,
+            stage_prefix="正在下载",
+            done_label="已完成",
+            index_base=1,
+            register=True,
+        )
+        done = len(paths)
 
         if db.is_cancel_requested(job_id) or cancelled:
             db.update_job(
@@ -473,42 +677,24 @@ class JobManager:
             self._register_existing_parts(job_id, parts_dir, registered, items_by_index)
             done = len(registered)
 
-        for idx, item in enumerate(items):
-            if db.is_cancel_requested(job_id):
-                break
-            preparing = "正在获取本集播放地址" if item.get("source") in ("TikTokShortDramaClient", "TikTokVideoClient") else "准备下载分集"
-            db.update_item(item["id"], status="running", progress=0, message=preparing, error="")
-            db.update_job(
-                job_id,
-                stage=f"下载分集 {idx + 1}/{total}",
-                message=item["title"],
-                progress=max(2.0, 2 + (idx / total) * 58),
-            )
+        parts_by_index, _, errors, cancelled = self._fetch_episodes(
+            job_id,
+            items,
+            parts_dir,
+            options,
+            resolver,
+            progress_base=2.0,
+            progress_span=58.0,
+            stage_prefix="下载分集",
+            done_label="分集就绪",
+            index_base=1,
+            register=False,
+        )
+        # 合并必须按分集顺序拼接，所以这里按序号还原，而不是按完成先后。
+        parts = [parts_by_index[i] for i in sorted(parts_by_index)]
+        done = len(parts)
 
-            def on_progress(value: float, text: str, *, _item=item, _idx=idx):
-                db.update_item(_item["id"], progress=value, message=text)
-                if value < 0:
-                    db.update_job(job_id, message=f"{_item['title']} · {text}")
-                else:
-                    p = 2 + ((_idx + min(max(value, 0.0), 0.99)) / total) * 58
-                    db.update_job(job_id, progress=min(60.0, p), message=f"{_item['title']} · {text}")
-
-            try:
-                if item.get("info_blob"):
-                    info = pickle.loads(item["info_blob"])
-                else:
-                    info = resolver.resolve(item, parts_dir)
-                output = engine.download_one(info, item, idx + 1, parts_dir, options, on_progress, lambda: db.is_cancel_requested(job_id))
-                parts.append(output)
-                done += 1
-                size_mb = output.stat().st_size / 1048576
-                db.update_item(item["id"], status="completed", progress=1, message=f"分集就绪 · {size_mb:.1f} MB", error="")
-            except Exception as exc:
-                logger.exception("Merge part failed: %s", item["title"])
-                errors.append(self._finish_item_failure(item["id"], exc))
-            db.update_job(job_id, done_items=done, progress=min(61.0, 2 + ((idx + 1) / total) * 58))
-
-        if db.is_cancel_requested(job_id):
+        if cancelled or db.is_cancel_requested(job_id):
             register_parts()
             db.update_job(
                 job_id,

@@ -12,3 +12,4 @@ dist/
 videodl_outputs/
 tools/Logs/
 .workbuddy/
+.scratch/

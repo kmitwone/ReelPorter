@@ -44,7 +44,7 @@
     jobSelection: new Set(),
     jobExpanded: new Set(),
     renderSig: {},
-    settings: { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "", download_workers: 2 },
+    settings: { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "", download_workers: 2, item_workers: 4, range_connections: 8 },
     pollTimer: null,
     jobRenderTimer: null,
     libRenderTimer: null,
@@ -91,6 +91,18 @@
     return Math.min(6, Math.max(1, n));
   }
 
+  function clampItemWorkers(value) {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n)) return 4;
+    return Math.min(16, Math.max(1, n));
+  }
+
+  function clampRangeConnections(value) {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n)) return 8;
+    return Math.min(16, Math.max(1, n));
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -114,6 +126,19 @@
     const s = total % 60;
     const pad = (v) => String(v).padStart(2, "0");
     return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  // 任务耗时：结束后用 finished_at 定格，运行中按当前时间滚动。
+  function jobElapsed(job) {
+    const started = Number(job.started_at) || 0;
+    if (!started) return "";
+    const ended = Number(job.finished_at) || 0;
+    const running = ["queued", "running", "cancelling"].includes(job.status);
+    const seconds = (ended || (running ? Date.now() / 1000 : 0)) - started;
+    if (seconds <= 0) return "";
+    const text = formatDuration(seconds);
+    if (!text) return "";
+    return ended ? `耗时 ${text}` : `已用 ${text}`;
   }
 
   function formatTime(ts) {
@@ -235,10 +260,10 @@
     list.innerHTML = "";
     const rows = [
       ["解析引擎", eng.ready ? `videodl v${eng.version || "?"}` : "未就绪", !eng.ready],
-      ["FFmpeg（合并 / 流媒体）", eng.ffmpeg || "未安装", !eng.ffmpeg],
+      ["FFmpeg（合并 / 流媒体 / CENC 解密）", eng.ffmpeg || "未安装", !eng.ffmpeg],
       ["N_m3u8DL-RE（可选增强）", (eng.optional && eng.optional["N_m3u8DL-RE"]) || "未安装", !(eng.optional && eng.optional["N_m3u8DL-RE"])],
       ["aria2c（可选加速）", (eng.optional && eng.optional.aria2c) || "未安装", !(eng.optional && eng.optional.aria2c)],
-      ["mp4decrypt（可选解密）", (eng.optional && eng.optional.mp4decrypt) || "未安装", !(eng.optional && eng.optional.mp4decrypt)],
+      ["mp4decrypt（可选，部分加密源）", (eng.optional && eng.optional.mp4decrypt) || "未安装", !(eng.optional && eng.optional.mp4decrypt)],
       ["Node.js（部分平台需要）", (eng.optional && eng.optional.node) || "未安装", !(eng.optional && eng.optional.node)],
     ];
     rows.forEach(([label, value, missing]) => {
@@ -280,6 +305,8 @@
           cookies_hongguo: typeof saved.cookies_hongguo === "string" ? saved.cookies_hongguo : "",
           proxy: typeof saved.proxy === "string" ? saved.proxy : "",
           download_workers: clampWorkers(saved.download_workers),
+          item_workers: clampItemWorkers(saved.item_workers),
+          range_connections: clampRangeConnections(saved.range_connections),
         };
       }
     } catch (_) { /* ignore corrupt settings */ }
@@ -296,6 +323,8 @@
     $("#optCookiesHongguo").value = state.settings.cookies_hongguo || "";
     $("#optProxy").value = state.settings.proxy || "";
     $("#optWorkers").value = state.settings.download_workers || 2;
+    $("#optItemWorkers").value = state.settings.item_workers || 4;
+    $("#optRangeConnections").value = state.settings.range_connections || 8;
     $("#settingsOverlay").hidden = false;
     $("#settingsDrawer").classList.add("is-open");
     $("#settingsDrawer").setAttribute("aria-hidden", "false");
@@ -320,21 +349,32 @@
       cookies_hongguo: $("#optCookiesHongguo").value.trim(),
       proxy,
       download_workers: clampWorkers($("#optWorkers").value),
+      item_workers: clampItemWorkers($("#optItemWorkers").value),
+      range_connections: clampRangeConnections($("#optRangeConnections").value),
     };
     persistSettings();
     // 并发是服务端的池子，改完要立刻推给后端；失败不拦住 Cookie 的保存。
-    api("/api/settings", { method: "PUT", body: { download_workers: state.settings.download_workers } })
+    api("/api/settings", {
+      method: "PUT",
+      body: {
+        download_workers: state.settings.download_workers,
+        item_workers: state.settings.item_workers,
+        range_connections: state.settings.range_connections,
+      },
+    })
       .then((res) => {
-        if (res && typeof res.download_workers === "number") {
-          state.settings.download_workers = res.download_workers;
-          persistSettings();
-        }
+        if (!res) return;
+        if (typeof res.download_workers === "number") state.settings.download_workers = res.download_workers;
+        if (typeof res.item_workers === "number") state.settings.item_workers = res.item_workers;
+        if (typeof res.range_connections === "number") state.settings.range_connections = res.range_connections;
+        persistSettings();
       })
       .catch(() => { /* 服务未响应时保留本地值，下次打开再同步 */ });
     if (state.parsed && (hasCookieFor("tiktok") || hasCookieFor("hongguo"))) {
       const warnings = state.parsed.warnings || [];
       const tiktokNeedsCookie = warnings.some((w) => w.includes("播放需要登录"));
-      const hongguoNeedsCookie = warnings.some((w) => w.includes("红果") && w.includes("需要登录"));
+      // 红果改走 App 通道后与 Cookie 无关；只有回落网页通道、分集不全时才提示用 Cookie。
+      const hongguoNeedsCookie = warnings.some((w) => w.includes("红果网页版仅前"));
       if (tiktokNeedsCookie) {
         state.parsed.warnings = state.parsed.warnings.filter((w) => !w.includes("播放需要登录"));
         if (!state.parsed.warnings.some((w) => w.includes("已保存 TikTok Cookie"))) {
@@ -343,7 +383,7 @@
         state.parsed.requires_login = false;
       }
       if (hongguoNeedsCookie && !state.parsed.warnings.some((w) => w.includes("已保存红果 Cookie"))) {
-        state.parsed.warnings.push("已保存红果 Cookie。红果短剧在解析时读取登录信息，请重新解析该链接以使用新的 Cookie。");
+        state.parsed.warnings.push("已保存红果 Cookie。这部剧目前走的是网页通道（App 通道没取到全量分集），重新解析该链接后才会用上新的 Cookie。");
       }
       renderResult();
     }
@@ -361,7 +401,7 @@
     $("#updateResult").hidden = !text;
   }
 
-  async function checkUpdate() {
+  async function checkUpdate(force = true) {
     const btn = $("#checkUpdate");
     btn.disabled = true;
     btn.textContent = "检查中…";
@@ -370,7 +410,7 @@
     $("#updateProgress").hidden = true;
     setUpdateStatus("正在检查最新版本…");
     try {
-      const info = await api("/api/update/check?force=1");
+      const info = await api(`/api/update/check${force ? "?force=1" : ""}`);
       if (!info.has_update) {
         setUpdateStatus(`已是最新版本 v${info.current}`);
         return;
@@ -396,6 +436,27 @@
     } finally {
       btn.disabled = false;
       btn.textContent = "检查更新";
+    }
+  }
+
+  // 启动后静默看一眼有没有新版：有就在侧栏角标上标出来，同一版本只提醒一次。
+  async function autoCheckUpdate() {
+    try {
+      const info = await api("/api/update/check");
+      if (!info || !info.has_update) return;
+      const badge = $("#sideVersion");
+      if (badge) {
+        badge.classList.add("has-update");
+        badge.title = `发现新版本 v${info.latest}（当前 v${info.current}），点「版本与更新」即可升级`;
+      }
+      let seen = "";
+      try { seen = localStorage.getItem("reelporter.updateSeen") || ""; } catch (_) { /* 无痕模式 */ }
+      if (seen !== String(info.latest)) {
+        try { localStorage.setItem("reelporter.updateSeen", String(info.latest)); } catch (_) { /* 忽略 */ }
+        toast(`发现新版本 v${info.latest}，点左下角「版本与更新」即可升级`, "success");
+      }
+    } catch (_) {
+      // 没网或被 GitHub 限流都无所谓：用户手动点「检查更新」时还会再试一次。
     }
   }
 
@@ -763,7 +824,10 @@
     if (parsed.warnings && parsed.warnings.length) {
       warn.innerHTML = "";
       warn.appendChild(el("span", "", parsed.warnings.join(" ")));
-      if ((parsed.warnings || []).some((w) => w.includes("TikTok") || w.includes("红果"))) {
+      const cookieHintNeeded = (parsed.warnings || []).some(
+        (w) => w.includes("播放需要登录") || w.includes("红果网页版仅前"),
+      );
+      if (cookieHintNeeded) {
         const btn = el("button", "link-btn", hasCookieFor("tiktok") || hasCookieFor("hongguo") || hasCookieFor("generic") ? "更新 Cookie" : "填写 Cookie");
         btn.type = "button";
         btn.addEventListener("click", openSettings);
@@ -869,8 +933,8 @@
     checkbox.checked = selected;
     checkbox.setAttribute("aria-label", `选择：${item.title}`);
     if (item.needs_login) {
-      // 红果等平台对未登录访客只公开前几集的分集地址，其余集数点下载也拿不到地址，
-      // 因此直接标记为不可选，避免用户全选后整批失败。
+      // 走网页通道时红果只公开前几集的分集地址，其余集数点下载也拿不到地址，
+      // 因此直接标记为不可选，避免用户全选后整批失败。App 通道取全量时不会出现这种情况。
       state.selection.delete(item.token);
       node.classList.add("is-locked");
       node.classList.remove("is-selected");
@@ -1259,8 +1323,12 @@
   }
 
   function jobSignature(job) {
+    // 运行中的任务耗时每秒都在变，用 5 秒粒度的时间片保证「已用」能滚动，
+    // 又不至于让 DOM 反复重建。
+    const tick = ["queued", "running", "cancelling"].includes(job.status) ? Math.floor(Date.now() / 5000) : 0;
     return JSON.stringify([
       job.status, job.progress, job.message, job.stage, job.error, job.done_items, job.output_file_id,
+      job.started_at, job.finished_at, tick,
       (job.items || []).map((it) => [it.status, Math.round((it.progress || 0) * 20), it.message]),
       (job.files || []).map((f) => f.id),
     ]);
@@ -1379,6 +1447,8 @@
     progRow.appendChild(track);
     const progMeta = el("div", "job-progress-meta");
     progMeta.appendChild(el("span", "job-message", job.message || job.stage || "等待开始"));
+    const elapsed = jobElapsed(job);
+    if (elapsed) progMeta.appendChild(el("span", "job-elapsed", elapsed));
     progMeta.appendChild(el("span", "job-percent", `${Math.round(Number(job.progress) || 0)}%`));
     progRow.appendChild(progMeta);
     main.appendChild(progRow);
@@ -1722,6 +1792,19 @@
     const dl = el("a", "btn secondary");
     dl.href = file.download_url;
     dl.innerHTML = `${ICONS.download}<span>保存到电脑</span>`;
+    // 视频可能已经在资源管理器里被移走或删掉：先探一次，避免下载链接直接把 404 页面甩给用户。
+    dl.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      try {
+        const resp = await fetch(file.download_url, { method: "HEAD" });
+        if (!resp.ok) {
+          toast("文件已不在磁盘上，已从视频库移除。", "error");
+          await loadFiles();
+          return;
+        }
+      } catch (_) { /* 探测失败就照常下载，让服务端给出准确错误 */ }
+      window.location.href = file.download_url;
+    });
     actions.appendChild(dl);
     // 视频本来就在电脑上，「保存到电脑」只是再导出一份；真正想找文件的人需要的是这个。
     const reveal = el("button", "btn ghost lib-reveal");
@@ -1769,6 +1852,8 @@
       toast(data && data.folder ? `已打开：${data.folder}` : "已在电脑上打开所在文件夹", "success");
     } catch (err) {
       toast(err.message, "error");
+      // 后端已把这个文件从库里删掉了，前端跟着刷新，卡片不该继续留在列表里。
+      if (err.code === "file_missing") await loadFiles();
     }
   }
 
@@ -1868,6 +1953,8 @@
 
   function openUpdate() {
     $("#updateModal").hidden = false;
+    // 打开面板先用缓存结果（10 分钟内不重复请求 GitHub），用户想强制刷新再点「检查更新」。
+    checkUpdate(false);
   }
 
   function closeUpdate() {
@@ -1948,7 +2035,7 @@
     $("#closeSettings").addEventListener("click", closeSettings);
     $("#settingsOverlay").addEventListener("click", closeSettings);
     $("#saveOptions").addEventListener("click", saveSettings);
-    $("#checkUpdate").addEventListener("click", checkUpdate);
+    $("#checkUpdate").addEventListener("click", () => checkUpdate(true));
     $("#applyUpdate").addEventListener("click", applyUpdate);
     $("#resetOptions").addEventListener("click", () => {
       state.settings = { source: "", cookies: "", cookies_tiktok: "", cookies_hongguo: "", proxy: "" };
@@ -1993,6 +2080,12 @@
     $("#libDownloadZip").addEventListener("click", downloadSelectedZip);
     $("#libDeleteSelected").addEventListener("click", deleteSelectedFiles);
 
+    // 用户多半是去资源管理器里移走 / 删掉视频，再切回浏览器。
+    // 回到页面的这一刻同步一次，卡片和统计数字就跟上磁盘的真实情况。
+    window.addEventListener("focus", () => {
+      if (state.view === "library") loadFiles();
+    });
+
     $$("[data-close-player]").forEach((node) => node.addEventListener("click", closePlayer));
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
@@ -2012,6 +2105,9 @@
     await loadHealth();
     await Promise.all([loadJobs(), loadFiles()]);
     updateNavCounts();
+    // 不阻塞界面：检查更新是网络请求，失败也不该拖慢启动。
+    autoCheckUpdate();
+    setInterval(autoCheckUpdate, 6 * 60 * 60 * 1000);
     startPolling();
   }
 
@@ -2020,6 +2116,8 @@
       const res = await api("/api/settings");
       if (res && typeof res.download_workers === "number") {
         state.settings.download_workers = clampWorkers(res.download_workers);
+        if (typeof res.item_workers === "number") state.settings.item_workers = clampItemWorkers(res.item_workers);
+        if (typeof res.range_connections === "number") state.settings.range_connections = clampRangeConnections(res.range_connections);
         persistSettings();
       }
     } catch (_) { /* 服务未就绪时忽略，保存设置时会再次推送 */ }

@@ -281,12 +281,22 @@
       <div class="field">
         <label for="optWorkers">下载并发 <span class="optional">1–6</span></label>
         <input id="optWorkers" type="number" min="1" max="6" step="1" inputmode="numeric" value="2">
-        <small>同时进行的下载任务数，默认 2。只影响任务级并发，单个任务内部仍按集顺序下载；调太高容易被平台限速，也可能撞上磁盘写入瓶颈。保存后立即生效，不会打断正在下载的任务。</small>
+        <small>同时进行的下载任务数，默认 2；只决定「几个任务同时在跑」，单个任务内部下几集由下面两项控制。保存后立即生效，不会打断正在下载的任务。</small>
+      </div>
+      <div class="field">
+        <label for="optItemWorkers">单任务并发 <span class="optional">1–16</span></label>
+        <input id="optItemWorkers" type="number" min="1" max="16" step="1" inputmode="numeric" value="4">
+        <small>同一个任务里同时下载几集，默认 4。200 集的合集不再一集一集排队；调大后总耗时约等于「串行耗时 ÷ 并发数」，但太大会吃满带宽、更容易被限速。只影响之后启动的任务。</small>
+      </div>
+      <div class="field">
+        <label for="optRangeConnections">单文件分片连接数 <span class="optional">1–16</span></label>
+        <input id="optRangeConnections" type="number" min="1" max="16" step="1" inputmode="numeric" value="8">
+        <small>把一集切成几段、每段一条连接并行下载，默认 8；1 表示退回单连接顺序下载。文件很小或服务端不支持分段时会自动退回单连接。只影响之后启动的任务。</small>
       </div>
       <div class="drawer-divider"></div>
       <h3 class="drawer-sub">运行环境</h3>
       <ul class="env-list" id="envList"></ul>
-      <p class="drawer-foot">引擎版本与依赖来自 CharlesPikachu/videodl。FFmpeg 用于合并视频与处理流媒体；N_m3u8DL-RE、aria2c、mp4decrypt 为可选增强工具。</p>
+      <p class="drawer-foot">引擎版本与依赖来自 CharlesPikachu/videodl。FFmpeg 用于合并视频、处理流媒体，并负责红果短剧的 CENC 解密（这三项都需要它）；N_m3u8DL-RE、aria2c、mp4decrypt 为可选增强工具。</p>
     </div>
     <div class="drawer-footer">
       <button class="btn ghost" id="resetOptions" type="button">恢复默认</button>

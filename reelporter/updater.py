@@ -65,6 +65,7 @@ _STATE: dict[str, object] = {
     "downloaded": 0,
     "payload_root": "",
     "staging": "",
+    "payload_exe": "",
 }
 
 
@@ -129,15 +130,25 @@ def _open(url: str, *, timeout: float = 20, stream: bool = False, headers: dict[
     raise RuntimeError(f"网络请求失败：{last_exc}")
 
 
+_WIN_ASSET_SUFFIXES = ("-windows-x64-setup.exe", "-windows-x64-portable.zip")
+
+
 def _asset_suffix() -> str:
     if sys.platform.startswith("win"):
-        return "-windows-x64-portable.zip"
+        return _WIN_ASSET_SUFFIXES[0]
     if sys.platform == "darwin":
         return "-macOS-universal.zip"
     return ""
 
 
 def _pick_asset(latest: str, assets: list[dict]) -> dict | None:
+    if sys.platform.startswith("win"):
+        # 优先装 exe：用户只要「下载 → 覆盖」，不需要先解压一整个 150MB 的目录包。
+        for suffix in _WIN_ASSET_SUFFIXES:
+            for asset in assets:
+                if str(asset.get("name") or "").endswith(suffix):
+                    return asset
+        return None
     suffix = _asset_suffix()
     if not suffix:
         return None
@@ -386,6 +397,19 @@ def _download_worker(info: dict) -> None:
         if _sha256_file(target).lower() != expected.lower():
             raise UpdateError("下载的文件校验不通过，已删除，请重试。", "sha_mismatch")
 
+        # 3) Windows 的 exe 更新包不需要解压：留着原样，安装时直接覆盖
+        if asset_name.lower().endswith(".exe"):
+            with _LOCK:
+                _STATE.update(
+                    phase="ready",
+                    progress=100.0,
+                    message=f"更新包 v{version} 已就绪",
+                    payload_root="",
+                    staging="",
+                    payload_exe=str(target),
+                )
+            return
+
         # 3) extract to staging
         with _LOCK:
             _STATE["phase"] = "extracting"
@@ -421,6 +445,47 @@ def _download_worker(info: dict) -> None:
 
 
 # --------------------------------------------------------------------------- apply
+
+def _write_windows_installer_helper(base: Path, exe: Path) -> Path:
+    """等当前进程退出后，用安装包静默覆盖到同一个目录。
+
+    用户数据（data/downloads 与 data/reelporter.db）在安装过程中不会被碰到，
+    因为它压根不在安装包里：make_package.py 把 data 列为排除项，installer_rp.nsi
+    的 Install 段只有 File /r，没有 RMDir /r $INSTDIR。所以这里不需要把 data 搬来搬去
+    ——搬出去再搬回来反而多出「中途失败把视频库放不回去」的风险。
+
+    唯一两条硬约束：
+    1. NSIS 的 /D 必须在整行最后，且不能加引号（带空格的路径由 /D 原样吃到行尾）。
+    2. 必须等旧进程真正退出，否则 exe 与 start.bat 被占用，覆盖会失败。
+    """
+    helper = base / "install_update.bat"
+    body = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        'set "PID=%~1"\r\n'
+        'set "EXE=%~2"\r\n'
+        'set "DST=%~3"\r\n'
+        ":wait\r\n"
+        # 匹配带引号的 PID：CSV 输出里内存列形如 "21,304 K"，只认带引号的 PID 才不会误判。
+        # find 必须写绝对路径 —— 装了 Git Bash 的用户 PATH 里 /usr/bin 排在前面，
+        # 裸写 find 会命中 GNU find，对存活进程也报「未找到」，安装就永远等不到启动。
+        'tasklist /FI "PID eq %PID%" /FO CSV /NH 2>nul | "%SystemRoot%\\System32\\find.exe" """%PID%""" >nul\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto wait\r\n"
+        ")\r\n"
+        '"%EXE%" /S /D=%DST%\r\n'
+        "if errorlevel 1 (\r\n"
+        "  echo [ReelPorter] update failed\r\n"
+        "  exit /b 1\r\n"
+        ")\r\n"
+        'start "" "%DST%\\start.bat"\r\n'
+        "endlocal\r\n"
+        "exit /b 0\r\n"
+    )
+    helper.write_text(body, encoding="ascii", newline="")
+    return helper
+
 
 def _write_windows_helper(base: Path, payload_root: Path) -> Path:
     helper = base / "apply_update.bat"
@@ -481,24 +546,38 @@ def apply_update() -> dict:
         version = str(_STATE["version"])
         payload_root = Path(str(_STATE["payload_root"]))
         staging = Path(str(_STATE["staging"]))
+        payload_exe = str(_STATE.get("payload_exe") or "")
     can_apply, reason = _can_apply()
     if not can_apply:
         raise UpdateError(reason or "当前环境不支持自动更新。", "not_supported")
     active = int(db.stats().get("active_jobs", 0) or 0)
     if active:
         raise UpdateError("还有任务正在运行，请等待完成或取消后再更新。", "busy_jobs")
-    if not payload_root.is_dir() or not staging.is_dir():
+    if payload_exe:
+        if not Path(payload_exe).is_file():
+            raise UpdateError("更新文件已丢失，请重新检查更新。", "not_ready")
+    elif not payload_root.is_dir() or not staging.is_dir():
         raise UpdateError("更新文件已丢失，请重新检查更新。", "not_ready")
 
     pid = os.getpid()
     if sys.platform.startswith("win"):
-        helper = _write_windows_helper(staging, payload_root)
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        subprocess.Popen(
-            ["cmd.exe", "/c", str(helper), str(pid), str(payload_root), str(config.ROOT_DIR)],
-            creationflags=flags,
-            close_fds=True,
-        )
+        if payload_exe:
+            # 下载到的就是安装包本身：退出后静默运行它，/D 指回当前目录，等价于「覆盖旧的」。
+            exe_path = Path(payload_exe)
+            helper = _write_windows_installer_helper(exe_path.parent, exe_path)
+            subprocess.Popen(
+                ["cmd.exe", "/c", str(helper), str(pid), str(exe_path), str(config.ROOT_DIR)],
+                creationflags=flags,
+                close_fds=True,
+            )
+        else:
+            helper = _write_windows_helper(staging, payload_root)
+            subprocess.Popen(
+                ["cmd.exe", "/c", str(helper), str(pid), str(payload_root), str(config.ROOT_DIR)],
+                creationflags=flags,
+                close_fds=True,
+            )
     else:
         app_path = _macos_app_path()
         if not app_path:

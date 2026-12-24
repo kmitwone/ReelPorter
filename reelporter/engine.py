@@ -5,6 +5,7 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -20,11 +21,12 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from . import config, douyin, hongguo, tiktok
+from . import config, douyin, fetcher, hongguo, hongguo_app, tiktok
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_READY = False
 _CACHE_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
 _ITEM_CACHE: "OrderedDict[str, tuple[float, Any]]" = OrderedDict()
 
 URL_RE = re.compile(r"https?://[^\s<>\"'，。；、）】》]+", re.IGNORECASE)
@@ -98,6 +100,9 @@ class EngineOptions:
     # 分开存，避免用户在一格 Cookie 里来回替换、结果下错平台。
     tiktok_cookies: str = ""
     hongguo_cookies: str = ""
+    # 单任务内同时下载几集 / 单文件切成几条连接下载。0 表示用全局默认值。
+    item_workers: int = 0
+    range_connections: int = 0
 
     @property
     def cookie_tiktok(self) -> str:
@@ -131,6 +136,12 @@ class EngineOptions:
             common_only=common_only,
             tiktok_cookies=tiktok_cookies,
             hongguo_cookies=hongguo_cookies,
+            item_workers=config.clamp_item_workers(raw.get("item_workers"), 0)
+            if raw.get("item_workers") not in (None, "")
+            else 0,
+            range_connections=config.clamp_range_connections(raw.get("range_connections"), 0)
+            if raw.get("range_connections") not in (None, "")
+            else 0,
         )
 
     def fingerprint(self) -> str:
@@ -906,13 +917,125 @@ def _parse_douyin_video(
 
 
 
-def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+# ------------------------------------------------------------- 红果 App 通道
+_APP_SESSION_LOCK = threading.Lock()
+_APP_SESSION: "hongguo_app.HongguoAppSession | None" = None
+_APP_SESSION_PROXY: str = ""
+
+
+def _app_session(options: EngineOptions) -> hongguo_app.HongguoAppSession:
+    """App 通道走匿名设备，和登录账号无关；设备注册一次就复用，省掉每集一次注册。"""
+    global _APP_SESSION, _APP_SESSION_PROXY
+    proxy = str(getattr(options, "proxy", "") or "").strip()
+    with _APP_SESSION_LOCK:
+        if _APP_SESSION is not None and _APP_SESSION_PROXY == proxy:
+            return _APP_SESSION
+        session = hongguo_app.HongguoAppSession(options)
+        session.register()
+        _APP_SESSION = session
+        _APP_SESSION_PROXY = proxy
+        return _APP_SESSION
+
+
+def _cenc_key_hex(value: Any) -> str:
+    """红果给的是 base64 的 16 字节 AES-128 密钥，ffmpeg 的 -decryption_key 要 32 位十六进制。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
     try:
-        catalog = hongguo.fetch_catalog(match["series_id"], options)
-    except hongguo.HongguoError as exc:
-        raise EngineError(exc.message, 422, exc.code) from exc
+        raw = base64.b64decode(text, validate=True)
+    except Exception:
+        return ""
+    return raw.hex() if len(raw) == 16 else ""
+
+
+def _app_catalog(series_id: str, options: EngineOptions) -> dict[str, Any] | None:
+    """用 App 接口取全量分集，整理成网页通道同构的目录；失败返回 None 交给网页通道兜底。"""
+    try:
+        detail = hongguo_app.app_detail(_app_session(options), series_id)
     except Exception as exc:
-        raise EngineError(f"红果短剧目录获取失败：{exc}", 422, "hongguo_failed") from exc
+        logger.warning("红果 App 通道解析失败，将回落网页通道：%s", exc, exc_info=True)
+        return None
+    title = str(detail.get("title") or "").strip() or f"红果短剧 {series_id}"
+    cover = detail.get("cover")
+    description = str(detail.get("description") or "")
+    episodes: list[dict[str, Any]] = []
+    for chapter in detail.get("episodes") or []:
+        number = int(chapter["index"])
+        vid = str(chapter["vid"])
+        episodes.append(
+            {
+                "episode": number,
+                "title": f"第 {number:02d} 集 · {title}",
+                "page_url": f"https://hongguoduanju.com/player/{series_id}/{vid}",
+                "cover": chapter.get("cover") or cover,
+                "duration": None,
+                "vid": vid,
+                "needs_login": False,
+            }
+        )
+    if not episodes:
+        return None
+    return {
+        "series_id": str(series_id),
+        "title": title,
+        "cover": cover,
+        "description": description,
+        "total": len(episodes),
+        "playable": len(episodes),
+        "unlock_all": True,
+        "auth_state": "app",
+        "channel": "app",
+        "episodes": episodes,
+    }
+
+
+def _decrypt_cenc(path: Path, key_hex: str, progress_cb=None) -> Path:
+    """CENC 加密的视频交给 ffmpeg 的 -decryption_key 解，解完原地替换原文件。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise EngineError(
+            "这一集是 CENC 加密视频，解密需要 FFmpeg。请安装 FFmpeg 并确保 ffmpeg 在 PATH 中后重试。",
+            422,
+            "ffmpeg_missing",
+        )
+    if progress_cb:
+        progress_cb(0.92, "正在解密视频")
+    temp = path.with_name(f"{path.stem}.dec{path.suffix}")
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-decryption_key", key_hex, "-i", str(path), "-c", "copy", str(temp)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=900,
+        )
+    except Exception as exc:
+        temp.unlink(missing_ok=True)
+        raise EngineError(f"红果视频解密失败：{exc}", 422, "hongguo_decrypt_failed") from exc
+    if proc.returncode != 0 or not temp.exists() or temp.stat().st_size <= 0:
+        temp.unlink(missing_ok=True)
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        hint = lines[0][:200] if lines else "未知错误"
+        raise EngineError(f"红果视频解密失败：{hint}", 422, "hongguo_decrypt_failed")
+    path.unlink(missing_ok=True)
+    temp.rename(path)
+    if progress_cb:
+        progress_cb(0.95, "解密完成")
+    return path
+
+
+def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, input_urls: list[str]) -> dict[str, Any]:
+    catalog = _app_catalog(match["series_id"], options)
+    if catalog is None:
+        try:
+            catalog = hongguo.fetch_catalog(match["series_id"], options)
+        except hongguo.HongguoError as exc:
+            raise EngineError(exc.message, 422, exc.code) from exc
+        except Exception as exc:
+            raise EngineError(f"红果短剧目录获取失败：{exc}", 422, "hongguo_failed") from exc
+        catalog["channel"] = "web"
 
     episodes = catalog["episodes"]
     items: list[dict[str, Any]] = []
@@ -939,21 +1062,46 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
 
     total = catalog["total"]
     playable = catalog["playable"]
+    channel = str(catalog.get("channel") or "web")
     warnings: list[str] = []
-    if playable < total:
+    if channel == "app":
+        warnings.append(
+            f"已通过红果 App 通道读取全部 {total} 集：App 接口不受网页端「仅前几集」的限制，也不需要登录。"
+            "视频是 CENC 加密的，下载完成后会自动用取流时拿到的密钥解密。"
+        )
         if options.cookie_hongguo:
-            warnings.append(
-                f"已填写红果 Cookie，但这次仍只拿到 {playable}/{total} 集的分集 ID："
-                "这份 Cookie 可能不是 hongguoduanju.com 的登录 Cookie（例如填成了 TikTok 的），"
-                "或登录状态已失效。请重新复制红果站的完整 Cookie，填到「解析设置 → 红果 Cookie」后再解析。"
-            )
+            warnings.append("红果 Cookie 这次没有用到：App 通道走的是匿名设备请求，与账号状态无关。")
+    elif playable < total:
+        if options.cookie_hongguo:
+            diag = hongguo.diagnose_cookie(options.cookie_hongguo)
+            if catalog.get("auth_state") == "authenticated" and catalog.get("unlock_all") is False:
+                # 最常见、也最容易误判的一种：账号明明登录着，是平台把网页端的解锁开关关了。
+                warnings.append(
+                    f"已填写红果 Cookie，但这次仍只拿到 {playable}/{total} 集的分集 ID。"
+                    "账号确实已经登录（页面标记 pcPlaybackAuthState=authenticated），"
+                    "但红果把这个账号的「登录解锁全集」开关关掉了（pc_login_unlock_all_episodes=false），"
+                    "所以网页端只放出前几集的分集 ID。这不是 Cookie 的问题，重新复制也没用——"
+                    "红果这么做是在引导去 App（网页上会弹「App 免费高清看全集」的二维码）。"
+                    "要整部剧只能换一个该开关仍为 true 的账号，或者在 App 里观看。"
+                )
+            elif diag["hint"]:
+                warnings.append(f"已填写红果 Cookie，但这次仍只拿到 {playable}/{total} 集的分集 ID。{diag['hint']}")
+            else:
+                warnings.append(
+                    f"已填写红果 Cookie，但这次仍只拿到 {playable}/{total} 集的分集 ID。"
+                    "票据齐全，账号也确实被识别出来了（页面能读到登录用户），说明 Cookie 本身没问题，"
+                    "是红果对这个账号只放开前几集的预览。常见原因是账号未完成实名认证、处在青少年模式，"
+                    "或账号被风控限量。这种情况换 Cookie 没用，需要换一个已完成实名认证的账号来复制 Cookie。"
+                )
         else:
             warnings.append(
                 f"红果网页版仅前 {playable} 集可免登录播放，其余 {total - playable} 集需要红果账号登录；"
                 f"整部剧共 {total} 集已全部列出，下载前请先在「解析设置 → 红果 Cookie」填写登录 Cookie。"
             )
     elif options.cookie_hongguo:
-        warnings.append(f"已使用红果 Cookie，{total} 集全部可下载。")
+        diag = hongguo.diagnose_cookie(options.cookie_hongguo)
+        ticket = f"（{diag['pairs']} 个字段，登录票据齐全）" if diag["ok"] else ""
+        warnings.append(f"已使用红果 Cookie{ticket}，{total} 集全部可下载。")
     if catalog.get("description"):
         # Keep the description out of the item list; it is only useful as context.
         pass
@@ -964,6 +1112,7 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
         "input_url": input_urls[0],
         "url": url,
         "title": catalog["title"],
+        "cover": catalog.get("cover"),
         "platform": _HONGGOO_PLATFORM,
         "source": _HONGGOO_CLIENT,
         "collection": len(items) > 1,
@@ -971,7 +1120,7 @@ def _parse_hongguo(url: str, match: dict[str, str], options: EngineOptions, inpu
         "items": items,
         "related_collection": None,
         "truncated": False,
-        "requires_login": playable < total,
+        "requires_login": channel != "app" and playable < total,
         "total_episodes": total,
         "loaded_episodes": len(items),
         "playable_episodes": playable,
@@ -1328,8 +1477,18 @@ class LazyResolver:
         self.options = options
         self._tiktok_session: tiktok.TikTokPlaybackSession | None = None
         self._hongguo_catalogs: dict[str, dict[str, Any]] = {}
+        # 只有 TikTok 的取流依赖一个共享的登录会话，必须串行；
+        # 红果 / 抖音 每集都是独立请求（App 会话本身已全局复用），
+        # 以前用同一把大锁把它们也排成队，三集光取流就多花 2~3 秒。
+        self._tiktok_lock = threading.Lock()
 
     def resolve(self, item: dict[str, Any], work_dir: Path) -> Any:
+        if item.get("source") in ("TikTokShortDramaClient", "TikTokVideoClient"):
+            with self._tiktok_lock:
+                return self._resolve_locked(item, work_dir)
+        return self._resolve_locked(item, work_dir)
+
+    def _resolve_locked(self, item: dict[str, Any], work_dir: Path) -> Any:
         if item.get("source") == "TikTokShortDramaClient":
             return self._resolve_tiktok(item, work_dir)
         if item.get("source") == "TikTokVideoClient":
@@ -1455,14 +1614,27 @@ class LazyResolver:
                 422,
                 "hongguo_login_required",
             )
-        download_url = (
-            hongguo.resolve_media_url(vid, series_id, self.options)
-            or hongguo.media_url(vid)
-        )
+        # 先走 App 通道：网页端对深层分集拿不到地址，App 接口会同时给出地址和 CENC 密钥。
+        app_media: dict[str, Any] | None = None
+        try:
+            app_media = hongguo_app.app_media(_app_session(self.options), vid)
+        except Exception:
+            app_media = None
+        cenc_key = ""
+        if app_media and str(app_media.get("url") or "").strip():
+            download_url = str(app_media["url"])
+            referer = str(app_media.get("referer") or hongguo_app.MEDIA_REFERER)
+            headers = {"User-Agent": hongguo_app.PLAYER_USER_AGENT, "Referer": referer}
+            cenc_key = _cenc_key_hex(app_media.get("cencKey"))
+        else:
+            download_url = (
+                hongguo.resolve_media_url(vid, series_id, self.options)
+                or hongguo.media_url(vid)
+            )
+            if not page_url:
+                page_url = f"https://hongguoduanju.com/player/{series_id}/{vid}"
+            headers = {"User-Agent": USER_AGENT, "Referer": page_url}
         VideoInfo = _modules().VideoInfo
-        if not page_url:
-            page_url = f"https://hongguoduanju.com/player/{series_id}/{vid}"
-        headers = {"User-Agent": USER_AGENT, "Referer": page_url}
         info = VideoInfo(
             source="WebMediaGrabber",
             title=item.get("title") or f"红果短剧 {vid}",
@@ -1478,6 +1650,8 @@ class LazyResolver:
         )
         info.duration = item.get("duration")
         info.hongguo_episode = item.get("episode")
+        # 空字符串表示明文；非空时 download_one 会在落盘后调用 ffmpeg 解密。
+        info.cenc_key = cenc_key
         return info
 
     def _resolve_douyin(self, item: dict[str, Any], work_dir: Path) -> Any:
@@ -1621,6 +1795,74 @@ def _directory_size(directory: Path) -> int:
     return total
 
 
+_FAST_FETCH_EXTS = {"mp4", "m4v", "mov", "ts", "mkv", "flv"}
+
+
+def _can_fast_fetch(info: Any, url: str) -> bool:
+    """判断这一项能否走分片并行下载。
+
+    只对「单条 http 直链 + 不需要二次合并」的普通视频生效；HLS、分离音轨、
+    ffmpeg / aria2c 专线都留给 videodl 自己处理。
+    """
+    if not url.startswith(("http://", "https://")):
+        return False
+    if getattr(info, "audio_save_path", ""):
+        return False
+    if getattr(info, "download_with_ffmpeg", False) or getattr(info, "download_with_aria2c", False):
+        return False
+    if getattr(info, "enable_nm3u8dlre", False):
+        return False
+    path_part = url.split("?", 1)[0].lower()
+    if path_part.endswith((".m3u8", ".mpd", ".m3u", ".txt")):
+        return False
+    ext = re.sub(r"[^A-Za-z0-9]", "", str(getattr(info, "ext", "") or "")).lower()
+    return not ext or ext in _FAST_FETCH_EXTS
+
+
+def _fast_fetch(
+    info: Any,
+    url: str,
+    dest: Path,
+    options: EngineOptions,
+    progress_cb,
+    cancel_check,
+) -> Path | None:
+    """分片并行下载；不可用时返回 None，由调用方回落 videodl。"""
+    headers = dict(getattr(info, "default_download_headers", {}) or {})
+    cookies = dict(getattr(info, "default_download_cookies", {}) or {})
+    proxies = {"http": options.proxy, "https": options.proxy} if options.proxy else None
+    connections = options.range_connections or config.RANGE_CONNECTIONS_DEFAULT
+
+    def on_progress(value: float, text: str) -> None:
+        if progress_cb is None:
+            return
+        # 后面的 0.9~0.99 留给解密和探片，下载阶段只报到 0.9。
+        progress_cb(min(0.9, max(0.0, value) * 0.9), text)
+
+    def on_cancel() -> bool:
+        return bool(cancel_check and cancel_check())
+
+    try:
+        return fetcher.fetch_file(
+            url,
+            dest,
+            headers=headers,
+            cookies=cookies,
+            proxies=proxies,
+            connections=connections,
+            progress_cb=on_progress,
+            cancel_cb=on_cancel,
+            label=str(getattr(info, "title", "")),
+        )
+    except fetcher.FetchCancelled as exc:
+        dest.unlink(missing_ok=True)
+        raise EngineError("下载已取消。", 499, "item_cancelled") from exc
+    except Exception as exc:
+        logger.warning("分片并行下载不可用，回落到普通下载（%s）：%s", url.split("?", 1)[0][:80], exc)
+        dest.unlink(missing_ok=True)
+        return None
+
+
 def download_one(
     info: Any,
     item: dict[str, Any],
@@ -1653,35 +1895,44 @@ def download_one(
     expected = _head_size(info, options)
     baseline = _directory_size(job_dir)
     before_files = {p.resolve() for p in job_dir.rglob("*") if p.is_file()}
-    stop = threading.Event()
 
-    def monitor():
-        while not stop.wait(0.6):
-            try:
-                current = max(0, _directory_size(job_dir) - baseline)
-                if expected and expected > 0:
-                    progress_cb(min(0.9, current / expected * 0.9), f"正在接收 {current / 1048576:.1f} / {expected / 1048576:.1f} MB")
-                else:
-                    progress_cb(-1, f"正在接收 {current / 1048576:.1f} MB")
-            except Exception:
-                # Progress reporting must never break a download.
-                pass
-
-    thread = threading.Thread(target=monitor, daemon=True)
-    thread.start()
-    try:
-        downloaded = client.download([info], num_threadings=1, request_overrides=overrides) or []
-    except Exception as exc:
-        raise EngineError(f"下载器执行失败：{exc}", 422, "download_failed") from exc
-    finally:
-        stop.set()
-        thread.join(timeout=2)
-
+    # 先试分片并行下载：videodl 的朴素下载器只有一条连接，实测单集 1 MB/s，
+    # 切成多段并发后能接近本地带宽。服务端不支持 Range 时自动回落。
     output: Path | None = None
-    if downloaded:
-        candidate = Path(str(downloaded[0].save_path))
-        if candidate.exists() and candidate.is_file():
-            output = candidate
+    fast_url = str(getattr(info, "download_url", "") or "")
+    if _can_fast_fetch(info, fast_url):
+        output = _fast_fetch(info, fast_url, Path(info.save_path), options, progress_cb, cancel_check)
+
+    if output is None:
+        stop = threading.Event()
+
+        def monitor():
+            while not stop.wait(0.6):
+                try:
+                    current = max(0, _directory_size(job_dir) - baseline)
+                    if expected and expected > 0:
+                        progress_cb(min(0.9, current / expected * 0.9), f"正在接收 {current / 1048576:.1f} / {expected / 1048576:.1f} MB")
+                    else:
+                        progress_cb(-1, f"正在接收 {current / 1048576:.1f} MB")
+                except Exception:
+                    # Progress reporting must never break a download.
+                    pass
+
+        thread = threading.Thread(target=monitor, daemon=True)
+        thread.start()
+        try:
+            downloaded = client.download([info], num_threadings=1, request_overrides=overrides) or []
+        except Exception as exc:
+            raise EngineError(f"下载器执行失败：{exc}", 422, "download_failed") from exc
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+
+    if output is None:
+        if downloaded:
+            candidate = Path(str(downloaded[0].save_path))
+            if candidate.exists() and candidate.is_file():
+                output = candidate
     if output is None:
         # Some upstream clients return an incomplete list; find the newest real media file.
         candidates = []
@@ -1703,6 +1954,10 @@ def download_one(
         output.resolve().relative_to(job_dir.resolve())
     except ValueError as exc:
         raise EngineError("下载器返回了意外路径，已拒绝该文件。", 422, "download_failed") from exc
+    # 红果 App 通道拿到的视频是 CENC 加密的，落盘后要就地解密成明文。
+    cenc_key = str(getattr(info, "cenc_key", "") or "")
+    if cenc_key:
+        output = _decrypt_cenc(output, cenc_key, progress_cb)
     return output
 
 

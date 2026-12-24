@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator
 
 from . import config
@@ -180,6 +181,37 @@ def set_setting(key: str, value: str) -> None:
         )
 
 
+def _fallback_cover(conn, vid: str, series_id: str) -> str | None:
+    """提交任务时如果没带封面，就用同一条分集 / 同一部剧的历史封面补上。
+
+    调用方可能只传 token 和标题（例如脚本或重跑旧任务），封面就断了；
+    文件卡片是靠 job_items.cover 反查的，这里补一次比前端到处兜底省事。
+    """
+    if vid:
+        row = conn.execute(
+            """
+            SELECT cover FROM job_items
+            WHERE cover IS NOT NULL AND cover != '' AND vid = ?
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (vid,),
+        ).fetchone()
+        if row:
+            return row["cover"]
+    if series_id:
+        row = conn.execute(
+            """
+            SELECT cover FROM job_items
+            WHERE cover IS NOT NULL AND cover != '' AND series_id = ?
+            ORDER BY rowid DESC LIMIT 1
+            """,
+            (series_id,),
+        ).fetchone()
+        if row:
+            return row["cover"]
+    return None
+
+
 def create_job(
     job_id: str,
     job_type: str,
@@ -198,6 +230,9 @@ def create_job(
             (job_id, job_type, title, len(items), now, _json_dumps(options), dir_name),
         )
         for position, item in enumerate(items):
+            cover = item.get("cover") or _fallback_cover(
+                conn, str(item.get("vid") or ""), str(item.get("series_id") or "")
+            )
             conn.execute(
                 """
                 INSERT INTO job_items
@@ -217,7 +252,7 @@ def create_job(
                     item.get("series_id", ""),
                     item.get("episode"),
                     item.get("duration"),
-                    item.get("cover"),
+                    cover,
                     1 if item.get("lazy") else 0,
                     item.get("info_blob"),
                 ),
@@ -264,6 +299,44 @@ def update_item(item_id: str, **fields: Any) -> None:
     sql = "UPDATE job_items SET " + ", ".join(f"{key} = ?" for key, _ in pairs) + " WHERE id = ?"
     with _session() as conn:
         conn.execute(sql, [value for _, value in pairs] + [item_id])
+
+
+def flush_progress(
+    job_id: str,
+    job_fields: dict[str, Any] | None,
+    item_entries: list[tuple[str, float, str]] | None,
+    item_states: list[tuple[str, str, str, str]] | None = None,
+) -> None:
+    """一次事务写完一批进度。
+
+    单条 update_job 实测 100ms 上下（新建连接 + commit + 抢写锁），
+    三路并发每 0.3 秒写一次就会把下载线程全堵在锁上；
+    合并成一个事务、每 0.4 秒落一次盘，写放大和锁竞争都消失了。
+    """
+    if not job_fields and not item_entries and not item_states:
+        return
+    with _session() as conn:
+        if item_entries:
+            conn.executemany(
+                "UPDATE job_items SET progress = ?, message = ? WHERE id = ?",
+                [(value, text, item_id) for item_id, value, text in item_entries],
+            )
+        if item_states:
+            conn.executemany(
+                "UPDATE job_items SET status = ?, progress = ?, message = ?, error = '' WHERE id = ?",
+                [(status, progress, message, item_id) for item_id, status, progress, message in item_states],
+            )
+        if job_fields:
+            allowed = {
+                "status", "progress", "stage", "message", "done_items",
+                "started_at", "finished_at", "output_file_id", "error", "cancel_requested", "title",
+            }
+            pairs = [(k, v) for k, v in job_fields.items() if k in allowed]
+            if pairs:
+                conn.execute(
+                    "UPDATE jobs SET " + ", ".join(f"{k} = ?" for k, _ in pairs) + " WHERE id = ?",
+                    [v for _, v in pairs] + [job_id],
+                )
 
 
 def add_file(
@@ -457,6 +530,57 @@ def delete_file_record(file_id: str) -> None:
         conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
         conn.execute("UPDATE jobs SET output_file_id = NULL WHERE output_file_id = ?", (file_id,))
         conn.execute("UPDATE job_items SET file_id = NULL WHERE file_id = ?", (file_id,))
+
+
+_RECONCILE_LOCK = threading.Lock()
+_RECONCILE_LAST = [0.0]
+
+
+def reconcile_files(root: Path | str | None = None, *, min_interval: float = 0.0) -> dict[str, int]:
+    """让视频库跟随磁盘：文件被移走、改名或删除后，记录一律从库里移除。
+
+    不尝试按文件名去别处「认领」新位置 —— 下载目录里同名文件很常见，
+    猜错就会把别人的文件算成这一集的产物。移走和删除因此统一按移除处理。
+    """
+    now = time.time()
+    with _RECONCILE_LOCK:
+        if min_interval and now - _RECONCILE_LAST[0] < min_interval:
+            return {"checked": 0, "removed": 0}
+        _RECONCILE_LAST[0] = now
+        with _session() as conn:
+            rows = conn.execute("SELECT id, path FROM files").fetchall()
+            gone: list[str] = []
+            for row in rows:
+                try:
+                    if Path(row["path"]).is_file():
+                        continue
+                except OSError:
+                    pass
+                gone.append(row["id"])
+            if not gone:
+                return {"checked": len(rows), "removed": 0}
+            for file_id in gone:
+                conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                conn.execute("UPDATE jobs SET output_file_id = NULL WHERE output_file_id = ?", (file_id,))
+                conn.execute("UPDATE job_items SET file_id = NULL WHERE file_id = ?", (file_id,))
+            return {"checked": len(rows), "removed": len(gone)}
+
+
+def reconcile_file(file_id: str) -> bool:
+    """单个文件对账：磁盘上已经没有了就删掉记录，返回是否被清掉。"""
+    with _session() as conn:
+        row = conn.execute("SELECT id, path FROM files WHERE id = ?", (file_id,)).fetchone()
+        if not row:
+            return True
+        try:
+            if Path(row["path"]).is_file():
+                return False
+        except OSError:
+            pass
+        conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        conn.execute("UPDATE jobs SET output_file_id = NULL WHERE output_file_id = ?", (file_id,))
+        conn.execute("UPDATE job_items SET file_id = NULL WHERE file_id = ?", (file_id,))
+        return True
 
 
 def set_cancel_requested(job_id: str) -> None:
