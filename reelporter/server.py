@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
+import sys
 import time
 import uuid
 import zipfile
@@ -29,6 +31,81 @@ def _is_within(path: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _windows_reveal(path: Path) -> bool:
+    """用 Shell API 打开父目录并选中文件，返回是否成功。
+
+    explorer 的 `/select,` 有个坑：它要求逗号后面**紧跟引号**，而 subprocess 用列表传参时
+    会把整个 `/select,C:\\...` 参数包上引号再剥掉，路径里只要有空格，参数就被空格截断成
+    `/select,C:\\...\\抖音短剧`，explorer 找不到目标就退回「文档」目录。
+    SHOpenFolderAndSelectItems 走 PIDL，完全绕开命令行解析，中文和空格都不影响。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        # STA 初始化，和后面 CoUninitialize 配对；重复初始化只会返回 S_FALSE，不报错。
+        ole32.CoInitializeEx(None, 2)
+        try:
+            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+            shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+            pidl = shell32.ILCreateFromPathW(str(path))
+            if not pidl:
+                return False
+            try:
+                shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+                shell32.SHOpenFolderAndSelectItems.argtypes = [
+                    ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint,
+                ]
+                return shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0
+            finally:
+                ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+                ole32.CoTaskMemFree(ctypes.c_void_p(pidl))
+        finally:
+            ole32.CoUninitialize()
+    except Exception:
+        return False
+
+
+def _reveal_in_file_manager(path: Path) -> bool:
+    """在系统文件管理器里定位这个文件，返回是否打开了。
+
+    Windows 优先走 Shell API（能选中文件）；失败再退回正确加引号的 explorer /select；
+    还不行就只打开目录 —— 至少不会把人送到「文档」里。
+    """
+    folder = path.parent
+    if sys.platform.startswith("win"):
+        if _windows_reveal(path):
+            return True
+        try:
+            # 逗号后面紧跟引号，中间不能有空格，否则路径会被空格截断。
+            subprocess.Popen(f'explorer /select,"{path}"', close_fds=True)
+            return True
+        except Exception:
+            pass
+        try:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+            return True
+        except OSError as exc:
+            raise engine.EngineError(
+                f"打开文件夹失败：{exc}", 501, "reveal_unsupported"
+            ) from exc
+
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)], close_fds=True)
+        else:
+            subprocess.Popen(["xdg-open", str(folder)], close_fds=True)
+    except FileNotFoundError as exc:
+        raise engine.EngineError(
+            "这台机器上没找到文件管理器，只能按路径手动打开。",
+            501,
+            "reveal_unsupported",
+        ) from exc
+    return True
 
 
 def _build_archive(file_records: list[dict], prefix: str) -> Path:
@@ -316,6 +393,18 @@ def create_app(manager: JobManager | None = None) -> Flask:
             conditional=True,
             max_age=0,
         )
+
+    @app.post("/api/files/<file_id>/reveal")
+    def reveal_file(file_id: str):
+        """在本机文件管理器里定位这个文件，省得用户按路径一层层翻。"""
+        record = db.get_file(file_id)
+        if not record:
+            raise engine.EngineError("文件不存在或已清理。", 404, "not_found")
+        path = Path(record["path"])
+        if not path.exists() or not _is_within(path, config.DOWNLOAD_DIR):
+            raise engine.EngineError("文件已不在磁盘上，可能已被手动删除。", 404, "file_missing")
+        _reveal_in_file_manager(path)
+        return jsonify({"ok": True, "path": str(path), "folder": str(path.parent)})
 
     @app.delete("/api/files/<file_id>")
     def delete_file(file_id: str):

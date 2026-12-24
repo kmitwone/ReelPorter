@@ -497,6 +497,8 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .lib-meta i { font-style: normal; color: var(--muted-2); }
 .library-actions { display: flex; align-items: center; gap: 6px; padding: 10px 12px 12px; }
 .library-actions .btn { flex: 1; height: 34px; font-size: 12px; padding: 0 8px; border-radius: 9px; }
+/* 「打开文件夹」按内容宽度排，不跟「保存到电脑」平分空间 */
+.library-actions .lib-reveal { flex: none; width: auto; white-space: nowrap; }
 .library-actions .icon-btn { width: 34px; height: 34px; flex: none; }
 .library-actions .icon-btn:hover { color: var(--red); border-color: #ecc7c2; background: var(--red-soft); }
 

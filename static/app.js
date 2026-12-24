@@ -1723,6 +1723,13 @@
     dl.href = file.download_url;
     dl.innerHTML = `${ICONS.download}<span>保存到电脑</span>`;
     actions.appendChild(dl);
+    // 视频本来就在电脑上，「保存到电脑」只是再导出一份；真正想找文件的人需要的是这个。
+    const reveal = el("button", "btn ghost lib-reveal");
+    reveal.type = "button";
+    reveal.title = "在电脑的文件管理器里打开这个视频所在的文件夹";
+    reveal.innerHTML = `${ICONS.folder}<span>打开文件夹</span>`;
+    reveal.addEventListener("click", () => revealFile(file));
+    actions.appendChild(reveal);
     const del = el("button", "icon-btn");
     del.type = "button";
     del.title = "删除文件";
@@ -1753,6 +1760,16 @@
       card.style.borderColor = checked ? "var(--green)" : "";
       card.style.boxShadow = checked ? "0 0 0 3px rgba(31,111,92,.08), var(--shadow-s)" : "";
     });
+  }
+
+  // 让本机文件管理器跳到这个文件所在的目录（Windows 会顺带选中它）。
+  async function revealFile(file) {
+    try {
+      const data = await api(`/api/files/${file.id}/reveal`, { method: "POST" });
+      toast(data && data.folder ? `已打开：${data.folder}` : "已在电脑上打开所在文件夹", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   async function deleteFile(file) {
