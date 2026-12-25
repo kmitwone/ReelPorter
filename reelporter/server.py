@@ -289,6 +289,28 @@ def create_app(manager: JobManager | None = None) -> Flask:
             raise engine.EngineError(exc.message, status_code, exc.code) from exc
         return jsonify({"ok": True, **result})
 
+    def _record_parse_history(text: str, result: dict) -> None:
+        """把成功解析的链接、封面、标题记到本地历史；失败不影响解析本身。"""
+        items = result.get("items") or []
+        title = str(result.get("title") or "").strip()
+        if not title and items:
+            title = str(items[0].get("title") or "").strip()
+        cover = str(result.get("cover") or "").strip()
+        if not cover:
+            for item in items:
+                if item.get("cover"):
+                    cover = str(item["cover"]).strip()
+                    break
+        link = str(result.get("input_url") or "").strip() or str(text or "").strip()
+        if not link:
+            return
+        try:
+            db.add_parse_history(
+                link, title=title, cover=cover, platform=str(result.get("platform") or "")
+            )
+        except Exception:
+            logger.warning("写入解析历史失败", exc_info=True)
+
     @app.post("/api/parse")
     def parse():
         body = _json_body()
@@ -297,6 +319,7 @@ def create_app(manager: JobManager | None = None) -> Flask:
             raise engine.EngineError("链接内容格式不正确。", 400, "bad_request")
         options = body.get("options") if isinstance(body.get("options"), dict) else {}
         result = engine.parse_url(text, options)
+        _record_parse_history(text, result)
         return jsonify({"ok": True, **result})
 
     @app.post("/api/jobs")
@@ -460,5 +483,42 @@ def create_app(manager: JobManager | None = None) -> Flask:
                 records.append(record)
         archive = _build_archive(records, "reelporter-selection")
         return _send_archive(archive, f"ReelPorter-素材-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+
+    # ---- 本地解析历史（只存 data/reelporter.db，不打包上传）----
+    @app.get("/api/history")
+    def history():
+        try:
+            limit = int(request.args.get("limit", "60"))
+        except ValueError:
+            limit = 60
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except ValueError:
+            offset = 0
+        query = (request.args.get("q") or "").strip()
+        sort = request.args.get("sort") or "recent"
+        return jsonify(
+            {"ok": True, **db.list_parse_history(limit=limit, offset=offset, query=query, sort=sort)}
+        )
+
+    @app.delete("/api/history")
+    def delete_history():
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        ids = body.get("ids")
+        all_rows = bool(body.get("all"))
+        if ids is None and not all_rows:
+            raise engine.EngineError(
+                "请指定要删除的历史记录，或传 all=true 清空全部。", 400, "bad_request"
+            )
+        if ids is not None:
+            if not isinstance(ids, list) or not ids:
+                raise engine.EngineError("请选择要删除的历史记录。", 400, "bad_request")
+            if len(ids) > 500:
+                raise engine.EngineError("一次最多删除 500 条历史记录。", 400, "bad_request")
+        deleted = db.delete_parse_history(
+            None if all_rows else [str(item) for item in ids], all_rows=all_rows
+        )
+        return jsonify({"ok": True, "deleted": deleted})
 
     return app

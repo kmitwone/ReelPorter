@@ -28,6 +28,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4.5v15M13 9h3M13 12.5h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           <span>视频库</span><b class="nav-count" id="navFileCount" hidden>0</b>
         </button>
+        <button class="nav-btn" data-view="history" role="tab" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>历史记录</span><b class="nav-count" id="navHistoryCount" hidden>0</b>
+        </button>
       </nav>
 
       <div class="side-foot">
@@ -238,6 +242,33 @@
         <div class="empty-state" id="libraryEmpty" hidden>
           <div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 4.5v15M13 9h3M13 12.5h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div>
           <h3>视频库还是空的</h3><p>完成第一个下载任务后，文件会出现在这里。</p>
+          <button class="btn primary" type="button" data-go="download">去获取视频</button>
+        </div>
+
+      </section>
+
+      <!-- ============ VIEW: HISTORY ============ -->
+      <section class="view" id="view-history" aria-labelledby="historyTitle">
+        <div class="view-head">
+          <div><span class="eyebrow"><span class="eyebrow-line"></span>PARSE HISTORY</span><h1 id="historyTitle">历史记录</h1><p>每次解析的链接、封面和标题只保存在本机，不会打包上传。点「复制」即可把链接复制回来再次解析。</p></div>
+          <div class="view-stats" id="historyStats"></div>
+        </div>
+        <div class="library-toolbar" id="historyToolbar" hidden>
+          <label class="check-all"><input type="checkbox" id="histSelectAll"><span class="custom-check"></span><span>全选</span></label>
+          <span class="select-summary" id="histSelectionSummary">已选 0 项</span>
+          <input class="lib-search" id="histSearch" type="search" spellcheck="false" placeholder="搜索标题 / 链接 / 平台" aria-label="搜索历史记录">
+          <select class="lib-sort" id="histSort" aria-label="排序方式">
+            <option value="recent">最新优先</option>
+            <option value="name">按标题</option>
+            <option value="url">按链接</option>
+          </select>
+          <div class="toolbar-spacer"></div>
+          <button class="btn ghost small danger-text" id="histDeleteSelected" type="button" disabled>删除所选</button>
+        </div>
+        <div class="library-grid" id="historyGrid"></div>
+        <div class="empty-state" id="historyEmpty" hidden>
+          <div class="empty-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 8v4l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div>
+          <h3>还没有解析记录</h3><p>解析过的链接会自动记在这里，方便随时复制回来再次使用。</p>
           <button class="btn primary" type="button" data-go="download">去获取视频</button>
         </div>
       </section>

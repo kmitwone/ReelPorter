@@ -16,6 +16,10 @@
   const MAX_LIB_PAGES = 200;
   // 一次画多少张卡片。条数再多也只是少画几张，总数和全选仍按真实条数走。
   const LIB_RENDER_STEP = 120;
+  // 本地解析历史分页与渲染步进，与视频库保持一致。
+  const HIST_PAGE = 60;
+  const MAX_HIST_PAGES = 200;
+  const HIST_RENDER_STEP = 120;
 
   const ICONS = {
     download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -26,6 +30,7 @@
     folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5a2 2 0 0 1 2-2h3.5l2 2H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7.5Z" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>',
     file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M6 18h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     chevron: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>',
   };
 
   const state = {
@@ -55,6 +60,12 @@
     libSort: "recent",
     libTotal: 0,
     libShow: LIB_RENDER_STEP,
+    histItems: [],
+    histTotal: 0,
+    histSelection: new Set(),
+    histQuery: "",
+    histSort: "recent",
+    histShow: HIST_RENDER_STEP,
   };
 
   /* ------------------------------ Helpers ------------------------------ */
@@ -189,7 +200,7 @@
   }
 
   /* ------------------------------ Navigation ------------------------------ */
-  const VIEW_LABELS = { download: "获取视频", tasks: "下载任务", library: "视频库" };
+  const VIEW_LABELS = { download: "获取视频", tasks: "下载任务", library: "视频库", history: "历史记录" };
   function switchView(name) {
     if (!VIEW_LABELS[name]) return;
     state.view = name;
@@ -203,6 +214,7 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
     if (name === "tasks") loadJobs(true);
     if (name === "library") loadFiles(true);
+    if (name === "history") loadHistory(true);
   }
 
   /* ------------------------------ Health & settings ------------------------------ */
@@ -650,6 +662,8 @@
     }
     setParsingBusy(false);
     if (successCount > 0) {
+      // 每次成功解析都会记进本地历史，解析完成后顺手刷新，切到视频库下方即可看到。
+      await loadHistory();
       toast(state.parsed && state.parsed.collection ? "解析完成，已展开选集" : "解析完成", "success");
     }
     if (errors.length) {
@@ -1214,6 +1228,12 @@
     const navFile = $("#navFileCount");
     navFile.hidden = state.files.length === 0;
     navFile.textContent = state.files.length > 99 ? "99+" : String(state.files.length);
+    const histTotal = Math.max(Number(state.histTotal) || 0, state.histItems.length);
+    const navHistory = $("#navHistoryCount");
+    if (navHistory) {
+      navHistory.hidden = histTotal === 0;
+      navHistory.textContent = histTotal > 99 ? "99+" : String(histTotal);
+    }
   }
 
   function clearResult() {
@@ -1925,6 +1945,217 @@
     }
   }
 
+  /* ------------------------------ Parse history ------------------------------ */
+  async function loadHistory(showToast = false, append = false) {
+    try {
+      const start = append ? state.histItems.length : 0;
+      let collected = append ? state.histItems.slice() : [];
+      let total = 0;
+      let offset = start;
+      let guard = 0;
+      const buildParams = (off) => {
+        const params = new URLSearchParams({ limit: String(HIST_PAGE), offset: String(off) });
+        if (state.histQuery) params.set("q", state.histQuery);
+        if (state.histSort) params.set("sort", state.histSort);
+        return params;
+      };
+      while (guard < MAX_HIST_PAGES) {
+        const data = await api(`/api/history?${buildParams(offset).toString()}`);
+        const incoming = data.items || [];
+        total = Number(data.total) || 0;
+        if (!incoming.length) break;
+        collected = collected.concat(incoming);
+        offset += incoming.length;
+        guard += 1;
+        if (collected.length >= total) break;
+      }
+      state.histTotal = total || collected.length;
+      state.histItems = collected;
+      if (!append) {
+        state.histShow = HIST_RENDER_STEP;
+        const valid = new Set(state.histItems.map((r) => r.id));
+        state.histSelection = new Set([...state.histSelection].filter((id) => valid.has(id)));
+      }
+      renderHistory();
+      updateNavCounts();
+      if (showToast) toast("历史记录已刷新", "success");
+    } catch (err) {
+      if (showToast) toast(err.message, "error");
+    }
+  }
+
+  function renderHistory() {
+    const grid = $("#historyGrid");
+    const items = state.histItems;
+    const total = Math.max(Number(state.histTotal) || 0, items.length);
+    $("#historyEmpty").hidden = total > 0;
+    $("#historyToolbar").hidden = total === 0;
+
+    $("#historyStats").innerHTML = "";
+    [["解析记录", total], ["已选", state.histSelection.size]].forEach(([label, value], index) => {
+      const box = el("div", "stat-box");
+      const strong = el("strong", "", String(value));
+      if (index === 1) strong.id = "histSelectedStat";
+      box.append(strong, el("span", "", label));
+      $("#historyStats").appendChild(box);
+    });
+
+    grid.innerHTML = "";
+    const shown = items.slice(0, Math.max(state.histShow, HIST_RENDER_STEP));
+    shown.forEach((record) => grid.appendChild(buildHistoryCard(record)));
+    if (shown.length < items.length) {
+      const more = el("button", "btn ghost grid-more", `显示更多（已显示 ${shown.length} / ${items.length}）`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        state.histShow += HIST_RENDER_STEP;
+        renderHistory();
+      });
+      grid.appendChild(more);
+    } else if (items.length < total) {
+      const more = el("button", "btn ghost grid-more", `加载更多（已取 ${items.length} / ${total}）`);
+      more.type = "button";
+      more.addEventListener("click", () => {
+        more.disabled = true;
+        loadHistory(false, true);
+      });
+      grid.appendChild(more);
+    }
+    updateHistorySelectionUI();
+  }
+
+  function buildHistoryCard(record) {
+    const card = el("article", "library-card history-card");
+    card.dataset.id = record.id;
+    const selected = state.histSelection.has(record.id);
+
+    const thumb = el("div", "library-thumb");
+    thumb.title = "点击复制解析链接";
+    if (record.cover) {
+      const img = document.createElement("img");
+      img.src = record.cover;
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.remove());
+      thumb.appendChild(img);
+    } else {
+      const fallback = el("span", "thumb-fallback");
+      fallback.innerHTML = ICONS.play;
+      thumb.appendChild(fallback);
+    }
+    thumb.appendChild(el("span", "lib-kind", record.platform || "解析链接"));
+    thumb.appendChild(el("span", "history-link", shortUrl(record.url)));
+    thumb.addEventListener("click", () => copyHistoryLink(record));
+
+    const check = el("label", "lib-check");
+    check.title = "选择用于批量删除";
+    check.addEventListener("click", (event) => event.stopPropagation());
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = selected;
+    box.setAttribute("aria-label", `选择历史记录：${record.title || record.url}`);
+    box.addEventListener("change", () => {
+      if (box.checked) state.histSelection.add(record.id);
+      else state.histSelection.delete(record.id);
+      updateHistorySelectionUI();
+    });
+    check.appendChild(box);
+    check.appendChild(el("span", "custom-check"));
+    thumb.appendChild(check);
+    card.appendChild(thumb);
+
+    const body = el("div", "library-body");
+    body.appendChild(el("h4", "", record.title || record.url));
+    const meta = el("div", "lib-meta");
+    meta.appendChild(el("span", "", formatTime(record.created_at)));
+    meta.appendChild(el("i", "", "·"));
+    meta.appendChild(el("span", "", shortUrl(record.url)));
+    body.appendChild(meta);
+    card.appendChild(body);
+
+    const actions = el("div", "library-actions");
+    const copy = el("button", "btn secondary");
+    copy.type = "button";
+    copy.innerHTML = `${ICONS.copy}<span>复制</span>`;
+    copy.addEventListener("click", () => copyHistoryLink(record));
+    actions.appendChild(copy);
+    const del = el("button", "btn ghost danger-text");
+    del.type = "button";
+    del.innerHTML = `${ICONS.trash}<span>删除</span>`;
+    del.addEventListener("click", () => deleteHistoryItem(record));
+    actions.appendChild(del);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function updateHistorySelectionUI() {
+    const count = state.histSelection.size;
+    const total = Math.max(Number(state.histTotal) || 0, state.histItems.length);
+    const all = total > 0 && count === total;
+    const some = count > 0 && count < total;
+    const selectAll = $("#histSelectAll");
+    selectAll.checked = all;
+    selectAll.indeterminate = some;
+    $("#histSelectionSummary").textContent = `已选 ${count} / ${total} 项`;
+    $("#histDeleteSelected").disabled = count === 0;
+    const stat = $("#histSelectedStat");
+    if (stat) stat.textContent = String(count);
+    $$(".history-card", $("#historyGrid")).forEach((card) => {
+      const checked = state.histSelection.has(card.dataset.id);
+      const box = $("input[type=checkbox]", card);
+      if (box) box.checked = checked;
+      card.style.borderColor = checked ? "var(--green)" : "";
+      card.style.boxShadow = checked ? "0 0 0 3px rgba(31,111,92,.08), var(--shadow-s)" : "";
+    });
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) throw new Error("浏览器拒绝了复制操作");
+  }
+
+  async function copyHistoryLink(record) {
+    try {
+      await copyText(record.url);
+      toast("链接已复制，可粘贴回解析框", "success");
+    } catch (err) {
+      toast(`复制失败：${err.message}`, "error");
+    }
+  }
+
+  async function deleteHistoryItem(record) {
+    if (!window.confirm(`确定从历史记录中删除「${record.title || shortUrl(record.url)}」吗？\n只删除这条记录，已下载的视频不受影响。`)) return;
+    try {
+      await api("/api/history", { method: "DELETE", body: { ids: [record.id] } });
+      state.histSelection.delete(record.id);
+      await loadHistory();
+      toast("历史记录已删除");
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  async function deleteSelectedHistory() {
+    const ids = [...state.histSelection];
+    if (!ids.length) return;
+    if (!window.confirm(`确定删除选中的 ${ids.length} 条历史记录吗？\n只删除记录，已下载的视频不受影响。`)) return;
+    try {
+      const data = await api("/api/history", { method: "DELETE", body: { ids } });
+      state.histSelection.clear();
+      await loadHistory();
+      toast(`已删除 ${data.deleted || ids.length} 条历史记录`);
+    } catch (err) { toast(err.message, "error"); }
+  }
+
   /* ------------------------------ Player ------------------------------ */
   function openPlayer(file) {
     const modal = $("#playerModal");
@@ -2022,7 +2253,7 @@
       const btn = $("#refreshAll");
       btn.classList.add("is-spinning");
       try {
-        await Promise.all([loadHealth(), loadJobs(), loadFiles()]);
+        await Promise.all([loadHealth(), loadJobs(), loadFiles(), loadHistory()]);
         toast("数据已刷新");
       } finally {
         btn.classList.remove("is-spinning");
@@ -2080,10 +2311,33 @@
     $("#libDownloadZip").addEventListener("click", downloadSelectedZip);
     $("#libDeleteSelected").addEventListener("click", deleteSelectedFiles);
 
+    $("#histSelectAll").addEventListener("change", (event) => {
+      if (event.target.checked) state.histItems.forEach((r) => state.histSelection.add(r.id));
+      else state.histSelection.clear();
+      updateHistorySelectionUI();
+    });
+    let histSearchTimer = null;
+    $("#histSearch").addEventListener("input", (event) => {
+      const value = event.target.value.trim();
+      if (histSearchTimer) clearTimeout(histSearchTimer);
+      histSearchTimer = setTimeout(() => {
+        state.histQuery = value;
+        state.histSelection.clear();
+        loadHistory();
+      }, 280);
+    });
+    $("#histSort").addEventListener("change", (event) => {
+      state.histSort = event.target.value || "recent";
+      state.histSelection.clear();
+      loadHistory();
+    });
+    $("#histDeleteSelected").addEventListener("click", deleteSelectedHistory);
+
     // 用户多半是去资源管理器里移走 / 删掉视频，再切回浏览器。
     // 回到页面的这一刻同步一次，卡片和统计数字就跟上磁盘的真实情况。
     window.addEventListener("focus", () => {
       if (state.view === "library") loadFiles();
+      if (state.view === "history") loadHistory();
     });
 
     $$("[data-close-player]").forEach((node) => node.addEventListener("click", closePlayer));
@@ -2103,7 +2357,7 @@
     // 并发是服务端状态，以服务端为准同步一次，避免本机 localStorage 与服务端不一致。
     syncServerSettings();
     await loadHealth();
-    await Promise.all([loadJobs(), loadFiles()]);
+    await Promise.all([loadJobs(), loadFiles(), loadHistory()]);
     updateNavCounts();
     // 不阻塞界面：检查更新是网络请求，失败也不该拖慢启动。
     autoCheckUpdate();

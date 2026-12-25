@@ -131,10 +131,23 @@ class _ProgressSink:
         self._thread.join(timeout=1)
 
 
+_VIDEO_EXTS = frozenset(
+    ("mp4", "mkv", "webm", "flv", "mov", "m4v", "avi", "ts", "mp3", "m4a")
+)
+
+
 def _safe_filename(title: str, fallback: str = "合集") -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(title or ""))
     name = re.sub(r"\s+", " ", name).strip(" .")
     name = name[:100].strip(" .")
+    # 平台标题偶尔自带 ".mp4" 后缀，生成文件夹名 / 合并成片名时还会再补一次
+    # 扩展名，不在这里剥掉就会出现 "EP13.mp4.mp4"。
+    for _ in range(2):
+        stem, dot, ext = name.rpartition(".")
+        if dot and ext.lower() in _VIDEO_EXTS and stem.strip(" ."):
+            name = stem.strip(" .")
+        else:
+            break
     return name or fallback
 
 

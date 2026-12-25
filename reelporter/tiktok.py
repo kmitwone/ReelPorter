@@ -140,6 +140,11 @@ def _normalize_episode(item: dict[str, Any], drama_id: str, fallback_number: int
     translated = str(dv.get("TranslatedDescription") or "").strip()
     original = str(item.get("desc") or "").strip()
     desc = translated or original
+    # 平台描述偶尔自带 ".mp4" 之类的扩展名；不先剥掉，标题会变成
+    # "第 13 集 · ... EP13.mp4"，下载器再补一次扩展名就成了 "EP13.mp4.mp4"。
+    desc = re.sub(
+        r"\.(?:mp4|mkv|webm|mov|m4v|avi|flv|ts)\s*$", "", desc, flags=re.IGNORECASE
+    ).strip()
     # Remove a trailing "EP12" style marker; the episode number is shown separately.
     clean_desc = re.sub(r"\s*[·|\-–—]?\s*EP\s*\d+\s*$", "", desc, flags=re.IGNORECASE).strip()
     if clean_desc:

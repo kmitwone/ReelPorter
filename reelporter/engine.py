@@ -1873,6 +1873,23 @@ def _fast_fetch(
     return None
 
 
+_VIDEO_EXTS = frozenset(
+    ("mp4", "mkv", "webm", "flv", "mov", "m4v", "avi", "ts", "mp3", "m4a")
+)
+
+
+def _strip_video_ext(name: str) -> str:
+    """剥掉标题末尾自带的视频扩展名，防止再拼一次后变成 xxx.mp4.mp4。"""
+    clean = str(name or "").rstrip()
+    for _ in range(2):
+        stem, dot, ext = clean.rpartition(".")
+        if dot and ext.lower() in _VIDEO_EXTS and stem.strip(" ."):
+            clean = stem.strip(" .")
+        else:
+            break
+    return clean
+
+
 def download_one(
     info: Any,
     item: dict[str, Any],
@@ -1887,6 +1904,7 @@ def download_one(
     job_dir.mkdir(parents=True, exist_ok=True)
     safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(getattr(info, "title", "") or item.get("title") or "video"))
     safe_title = re.sub(r"\s+", " ", safe_title).strip(" .")[:90] or "video"
+    safe_title = _strip_video_ext(safe_title) or "video"
     prefix = f"{sequence:02d} - {safe_title}" if sequence < 100 else f"{sequence:03d} - {safe_title}"
     ext = re.sub(r"[^A-Za-z0-9]", "", str(getattr(info, "ext", "") or "mp4")).lower() or "mp4"
     if ext not in ("mp4", "mkv", "webm", "flv", "mov", "m4v", "avi", "ts", "mp3", "m4a"):

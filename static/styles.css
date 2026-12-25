@@ -505,6 +505,18 @@ input[type="checkbox"]:focus-visible + .custom-check { outline: 2px solid var(--
 .library-actions .icon-btn { width: 34px; height: 34px; flex: none; }
 .library-actions .icon-btn:hover { color: var(--red); border-color: #ecc7c2; background: var(--red-soft); }
 
+/* ---------- Parse history ---------- */
+.history-card .library-thumb { cursor: default; }
+.history-card .library-thumb img { opacity: 1; }
+.history-card .history-link {
+  position: absolute; left: 10px; bottom: 9px; max-width: calc(100% - 20px);
+  padding: 1px 7px; border-radius: 5px; background: rgba(11, 22, 19, .8);
+  color: #fff; font-family: var(--font-mono); font-size: 10.5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.history-card .library-body h4 { word-break: break-word; }
+.history-card .library-actions .btn.ghost:hover { color: var(--red); border-color: #ecc7c2; background: var(--red-soft); }
+
 /* ---------- Drawer & modal ---------- */
 .overlay { position: fixed; inset: 0; z-index: 60; background: rgba(16, 28, 24, .36); backdrop-filter: blur(3px); animation: fade .2s; }
 @keyframes fade { from { opacity: 0; } }

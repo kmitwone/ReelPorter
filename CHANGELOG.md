@@ -2,6 +2,22 @@
 
 > 基线：`2af82c3 chore(release): v1.0.4`
 > 本文覆盖 v1.0.4 之后工作区里的全部改动，分为「全部改动清单」和「本轮改动详解」两部分。
+> **本次发布 v1.0.6 → v1.0.7** 的改动见下方「本次改动速览」，以及 [二.8 历史记录](#8-历史记录新能力)、[二.9 下载文件名 .mp4.mp4 重复](#9-下载文件名-mp4mp4-重复缺陷修复)；对外发布的 Release 说明见 `build_tmp/release_notes_v1.0.7.md`。
+
+## 本次改动速览（v1.0.6 → v1.0.7）
+
+| 文件 | 增减 | 主要内容 |
+|---|---|---|
+| `reelporter/__init__.py` | 1 | 版本号 `1.0.6` → `1.0.7` |
+| `reelporter/db.py` | +109 | 新增 `parse_history` 表（URL 唯一、空封面不覆盖）与 `add_parse_history` / `list_parse_history` / `delete_parse_history`；`stats()` 增加 `history` 计数 |
+| `reelporter/server.py` | +60 | `/api/parse` 成功后写本地历史（失败不影响解析）；新增 `GET /api/history`（分页、搜索、排序）与 `DELETE /api/history`（单项 / 批量 / 全部） |
+| `static/index.html` / `static/app.js` / `static/styles.css` | +303 | 侧边栏「历史记录」入口与角标、独立 `view-history` 页面、复制 / 删除、搜索 / 排序 / 全选 / 批量删除 |
+| `reelporter/tiktok.py` | +5 | 描述末尾先剥视频扩展名再剥 `EP\d+` 标记 |
+| `reelporter/engine.py` | +18 | 新增 `_strip_video_ext()`，下载文件名生成前剥掉标题自带扩展名 |
+| `reelporter/jobs.py` | +13 | `_safe_filename()` 同样剥末尾扩展名，文件夹名与合并成片名不再叠后缀 |
+| `README.md` | +5/−5 | 版本与下载链接更新至 1.0.7 |
+
+**本地边界**：历史记录功能随新版打包上传；个人解析记录只写入本机 `data/reelporter.db`，`data/` 已被 `.gitignore` 与所有打包脚本排除，不进入任何发布包。
 
 ---
 
@@ -156,6 +172,34 @@
 **验证与修复存量**：
 - 第 11 集端到端重下：`h264 + aac`，44.1kHz 双声道，186.5s / 20,188,750 字节；
 - 库内 20 个无声文件全部原地替换为带音轨的合流 MP4，20/20 成功，数据库文件大小同步；全库 TikTok 文件 `silent count = 0`。
+
+### 8. 历史记录（新能力）
+
+**需求**：在左侧导航「视频库」下方增加独立的「历史记录」入口，保留每次解析的链接、封面和标题；卡片样式参考视频库，卡片按钮改为「复制」「删除」；支持搜索、排序、多选、删除；功能随新版打包发布，但历史数据只保留在本机，不打包上传。
+
+**实现**：
+- `reelporter/db.py`：新增 `parse_history` 表（URL 唯一，重复解析刷新标题 / 封面 / 时间，空封面不覆盖已有封面），提供 `add_parse_history` / `list_parse_history` / `delete_parse_history`；`stats()` 增加 `history` 计数。
+- `reelporter/server.py`：`/api/parse` 成功后写入链接、标题、封面、平台（解析失败不写，也不影响解析本身）；新增 `GET /api/history`（分页、搜索、排序）与 `DELETE /api/history`（单项 / 批量 / 全部，只清记录不碰已下载文件）。
+- `static/index.html`、`static/styles.css`、`static/app.js`：侧边栏新增第 4 项「历史记录」与条数角标，独立 `view-history` 页面复用视频库卡片样式；卡片按钮为「复制」「删除」（点封面也复制），工具栏含全选、已选统计、搜索（标题 / 链接 / 平台）、排序（最新优先 / 按标题 / 按链接）、删除所选。
+
+**本地边界**：数据写入 `data/reelporter.db`，`data/` 已被 `.gitignore` 与所有打包脚本排除；已核对暂存目录与四个发布包，均无应用 `data/`，即功能进包、个人解析记录不进包。
+
+**验证**：隔离数据目录端到端验证写入、去重刷新、搜索、排序、失败不写历史、单项 / 批量删除；本机浏览器实测侧边栏入口、计数、复制剪贴板、全选、搜索、排序、单项 / 批量删除并截图确认布局。
+
+### 9. 下载文件名 `.mp4.mp4` 重复（缺陷修复）
+
+**现象**：下载结果出现 `01 - 第 13 集 · The Dragon's Substitute Bride EP13.mp4.mp4`。
+
+**原因**：TikTok 某集描述本身以 `.mp4` 结尾，`tiktok._normalize_episode` 只剥尾部 `EP13` 标记、不剥扩展名，导致标题变成「第 13 集 · ... EP13.mp4」；随后 `engine.download_one` 与合并成片命名又统一补一次 `.mp4`。
+
+**修复**：
+- `reelporter/tiktok.py`：先剥描述末尾的视频扩展名，再剥 `EP\d+` 标记；
+- `reelporter/engine.py`：新增 `_strip_video_ext()`，生成文件名前剥掉标题末尾自带的视频扩展名（通用兜底，覆盖所有平台）；
+- `reelporter/jobs.py`：`_safe_filename()` 同样剥末尾扩展名，文件夹名与合并成片名也不会再叠一次后缀。
+
+**存量清理**：一次性清理数据库历史标题中的扩展名（`jobs` 3 条、`job_items` 77 条）；视频库中已失效的 `.mp4.mp4` 记录随磁盘对账清除。
+
+**验证**：`_strip_video_ext` / `_safe_filename` / `_normalize_episode` 三组用例通过；新解析的标题不再带 `.mp4`。
 
 ---
 

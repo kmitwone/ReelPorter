@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -120,9 +121,20 @@ def init_db() -> None:
                     value TEXT NOT NULL DEFAULT ''
                 );
 
+                -- 解析历史只留在本地 data/reelporter.db；打包脚本一律排除 data/。
+                CREATE TABLE IF NOT EXISTS parse_history (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL DEFAULT '',
+                    cover TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_items_job ON job_items(job_id, position);
                 CREATE INDEX IF NOT EXISTS idx_files_job ON files(job_id);
+                CREATE INDEX IF NOT EXISTS idx_parse_history_created ON parse_history(created_at DESC);
                 """
             )
             _ensure_columns(conn)
@@ -617,6 +629,94 @@ def recover_interrupted_jobs() -> list[str]:
         ]
 
 
+def add_parse_history(
+    url: str, title: str = "", cover: str = "", platform: str = ""
+) -> dict[str, Any]:
+    """记录一次成功解析的链接、标题与封面。
+
+    同一链接重复解析时刷新标题 / 封面 / 时间，不堆重复卡片；
+    封面为空的解析不会抹掉上一次拿到的封面。记录只写本地数据库，不进发布包。
+    """
+    init_db()
+    link = str(url or "").strip()
+    if not link:
+        raise ValueError("empty parse history url")
+    now = _now()
+    with _session() as conn:
+        conn.execute(
+            """
+            INSERT INTO parse_history (id, url, title, cover, platform, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                cover = CASE WHEN excluded.cover != '' THEN excluded.cover ELSE parse_history.cover END,
+                platform = excluded.platform,
+                created_at = excluded.created_at
+            """,
+            (
+                uuid.uuid4().hex,
+                link,
+                str(title or "").strip(),
+                str(cover or "").strip(),
+                str(platform or "").strip(),
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM parse_history WHERE url = ?", (link,)).fetchone()
+    return dict(row)
+
+
+def list_parse_history(
+    limit: int = 60,
+    offset: int = 0,
+    query: str = "",
+    sort: str = "recent",
+) -> dict[str, Any]:
+    """分页查询解析历史，支持标题 / 链接 / 平台搜索与排序。"""
+    limit = max(1, min(int(limit or 60), 200))
+    offset = max(0, int(offset or 0))
+    keyword = str(query or "").strip()
+    where = ""
+    params: list[Any] = []
+    if keyword:
+        like = f"%{keyword}%"
+        where = " WHERE (title LIKE ? OR url LIKE ? OR platform LIKE ?)"
+        params = [like, like, like]
+    order = {
+        "recent": " ORDER BY created_at DESC, rowid DESC",
+        "name": " ORDER BY title COLLATE NOCASE ASC, created_at DESC",
+        "url": " ORDER BY url COLLATE NOCASE ASC, created_at DESC",
+    }.get(str(sort or ""), " ORDER BY created_at DESC, rowid DESC")
+    with _session() as conn:
+        total = conn.execute("SELECT COUNT(*) AS n FROM parse_history" + where, params).fetchone()["n"]
+        rows = conn.execute(
+            "SELECT * FROM parse_history" + where + order + " LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        return {
+            "items": [dict(row) for row in rows],
+            "total": int(total),
+            "limit": limit,
+            "offset": offset,
+        }
+
+
+def delete_parse_history(ids: list[str] | None = None, *, all_rows: bool = False) -> int:
+    """删除本地解析历史；只清记录，不碰已下载的视频文件。"""
+    with _session() as conn:
+        if all_rows or ids is None:
+            return int(conn.execute("DELETE FROM parse_history").rowcount)
+        clean = [str(item) for item in ids if item]
+        if not clean:
+            return 0
+        placeholders = ",".join("?" for _ in clean)
+        return int(
+            conn.execute(
+                f"DELETE FROM parse_history WHERE id IN ({placeholders})", clean
+            ).rowcount
+        )
+
+
 def stats() -> dict[str, int]:
     with _session() as conn:
         jobs = conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE hidden = 0").fetchone()["n"]
@@ -625,4 +725,11 @@ def stats() -> dict[str, int]:
         active = conn.execute(
             "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running', 'cancelling')"
         ).fetchone()["n"]
-        return {"jobs": jobs, "files": files, "total_size": total_size, "active_jobs": active}
+        history = conn.execute("SELECT COUNT(*) AS n FROM parse_history").fetchone()["n"]
+        return {
+            "jobs": jobs,
+            "files": files,
+            "total_size": total_size,
+            "active_jobs": active,
+            "history": history,
+        }

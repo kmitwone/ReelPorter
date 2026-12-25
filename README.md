@@ -2,7 +2,7 @@
 
 基于 [CharlesPikachu/videodl](https://github.com/CharlesPikachu/videodl) 的本地视频下载控制面板。粘贴链接即可解析，勾选想要的单集，支持批量下载、整包下载和合集合并成一个 MP4。
 
-当前版本 **1.0.6**，最新改动见 [CHANGELOG.md](CHANGELOG.md) 与 [Releases](https://github.com/kmitwone/ReelPorter/releases)。
+当前版本 **1.0.7**，最新改动见 [CHANGELOG.md](CHANGELOG.md) 与 [Releases](https://github.com/kmitwone/ReelPorter/releases)。
 
 ## 下载
 
@@ -10,10 +10,10 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows 64 位（安装版） | [ReelPorter-1.0.6-windows-x64-setup.exe](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-windows-x64-setup.exe) | 双击安装到 `%LOCALAPPDATA%\Programs\ReelPorter`；带桌面/开始菜单快捷方式与卸载器。应用内「版本与更新」可直接拉新版 exe 覆盖，**不碰 `data/` 里的视频与任务库** |
-| Windows 64 位（免安装） | [ReelPorter-1.0.6-windows-x64-portable.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-windows-x64-portable.zip) | 解压即用，内置 Python、FFmpeg、N_m3u8DL-RE；适合放 U 盘或不希望写注册表 |
-| macOS（Intel + Apple 芯片） | [ReelPorter-1.0.6-macOS-universal.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-macOS-universal.zip) | 通用二进制，解压得到 `ReelPorter.app`，首次打开需在「系统设置 → 隐私与安全性」放行 |
-| Linux x86_64 | [ReelPorter-1.0.6-linux-x64.tar.gz](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-linux-x64.tar.gz) | 源码 + 一键建虚拟环境，约 2.4 MB；需自备 Python 3.10+ 与 FFmpeg，见下方「Linux 启动」 |
+| Windows 64 位（安装版） | [ReelPorter-1.0.7-windows-x64-setup.exe](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.7-windows-x64-setup.exe) | 双击安装到 `%LOCALAPPDATA%\Programs\ReelPorter`；带桌面/开始菜单快捷方式与卸载器。应用内「版本与更新」可直接拉新版 exe 覆盖，**不碰 `data/` 里的视频与任务库** |
+| Windows 64 位（免安装） | [ReelPorter-1.0.7-windows-x64-portable.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.7-windows-x64-portable.zip) | 解压即用，内置 Python、FFmpeg、N_m3u8DL-RE；适合放 U 盘或不希望写注册表 |
+| macOS（Intel + Apple 芯片） | [ReelPorter-1.0.7-macOS-universal.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.7-macOS-universal.zip) | 通用二进制，解压得到 `ReelPorter.app`，首次打开需在「系统设置 → 隐私与安全性」放行 |
+| Linux x86_64 | [ReelPorter-1.0.7-linux-x64.tar.gz](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.7-linux-x64.tar.gz) | 源码 + 一键建虚拟环境，约 2.4 MB；需自备 Python 3.10+ 与 FFmpeg，见下方「Linux 启动」 |
 | Android（遥控端） | [ReelPorter-1.0.0-android-remote.apk](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-android-remote.apk) | 伴侣 App，连接电脑上开启的局域网模式面板，本身不下载 |
 
 校验值见 [SHA256SUMS.txt](https://github.com/kmitwone/ReelPorter/releases/latest/download/SHA256SUMS.txt)，全部产物在 [Releases](https://github.com/kmitwone/ReelPorter/releases) 页。
@@ -59,8 +59,8 @@ python3 -m venv .venv
 下载的 Linux 包里已经把上述步骤做成脚本：
 
 ```bash
-tar -xzf ReelPorter-1.0.6-linux-x64.tar.gz
-cd ReelPorter-1.0.6
+tar -xzf ReelPorter-1.0.7-linux-x64.tar.gz
+cd ReelPorter-1.0.7
 ./install.sh      # 只需一次：建 .venv 并装依赖
 ./start.sh        # 启动
 ```
@@ -189,6 +189,8 @@ python -m venv .venv
 如果 PyPI 解析 `pyfreeproxy` / `quickjs` 在 Python 3.13 上冲突，本项目已把该可选自动代理依赖从 `requirements-engine.txt` 剔除；面板使用显式 HTTP/HTTPS 代理，不依赖 `pyfreeproxy`。
 
 ## 已验证的能力
+
+1.0.7 新增「历史记录」页面（写入 / 去重刷新 / 搜索 / 排序 / 复制 / 单项与批量删除，本地浏览器实测并截图确认）及下载文件名 `.mp4.mp4` 重复修复；历史记录只写本机 `data/reelporter.db`，不进发布包。
 
 1.0.6 在 Windows 上做过完整验证，覆盖：
 
