@@ -319,36 +319,67 @@ def fetch_catalog(drama_id: str, options) -> dict[str, Any]:
     }
 
 
+def _is_dash_media_url(url: str, kind: str) -> bool:
+    """识别 TikTok DASH 分离流的路径特征：media-video-hvc1/、media-audio-und-mp4a/。"""
+    path = url.split("?", 1)[0].lower()
+    return f"/media-{kind}-" in path or path.endswith(f"/media-{kind}")
+
+
+def _urls_from(value: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(value, str):
+        if value.startswith(("http://", "https://")):
+            out.append(value)
+    elif isinstance(value, list):
+        for entry in value:
+            out.extend(_urls_from(entry))
+    elif isinstance(value, dict):
+        for key in ("UrlList", "url_list", "urlList", "urls", "Url", "url", "MainUrl", "BackupUrl", "FallbackUrl"):
+            if key in value:
+                out.extend(_urls_from(value[key]))
+    return out
+
+
+def _dedupe_urls(urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for url in urls:
+        if url not in seen:
+            seen.add(url)
+            result.append(url)
+    return result
+
+
 def extract_playback_urls(item_struct: dict[str, Any]) -> list[str]:
-    """Extract playable MP4 URLs from a TikTok itemInfo.itemStruct object, best quality first."""
+    """Extract playable MP4 URLs from a TikTok itemInfo.itemStruct object.
+
+    关键是「合流优先」：TikTok 部分短剧会同时下发 DASH 分离流（bitrateInfo.Format=dash，
+    URL 形如 .../media-video-hvc1/）和合流 MP4（Format=mp4，H.264+AAC）。DASH 那条
+    码率/体积更大，但只有画面没有音轨，音频单独放在 bitrateAudioInfo 里。以前只按
+    DataSize 排序，会把它顶到第一位，导致下载出的整部剧全是无声视频。现在按层级排：
+    2=音视频合流，1=DASH 纯视频（兜底），0=纯音频，层级内再按清晰度排。
+    """
     if not isinstance(item_struct, dict):
         return []
     video = item_struct.get("video") or {}
     if not isinstance(video, dict):
         return []
 
-    def urls_from(value: Any) -> list[str]:
-        out: list[str] = []
-        if isinstance(value, str):
-            if value.startswith(("http://", "https://")):
-                out.append(value)
-        elif isinstance(value, list):
-            for entry in value:
-                out.extend(urls_from(entry))
-        elif isinstance(value, dict):
-            for key in ("UrlList", "url_list", "urlList", "urls", "Url", "url"):
-                if key in value:
-                    out.extend(urls_from(value[key]))
-        return out
-
-    candidates: list[tuple[int, int, int, str]] = []
+    # (tier, priority, size, -order, url)
+    candidates: list[tuple[int, int, int, int, str]] = []
     order = 0
 
-    def add(value: Any, priority: int, size: int = 0):
+    def add(value: Any, priority: int, size: int = 0, *, dash: bool = False, audio_only: bool = False):
         nonlocal order
-        for url in urls_from(value):
+        for url in _urls_from(value):
             order += 1
-            candidates.append((priority, size, -order, url))
+            if audio_only or _is_dash_media_url(url, "audio"):
+                tier = 0
+            elif dash or _is_dash_media_url(url, "video"):
+                tier = 1
+            else:
+                tier = 2
+            candidates.append((tier, priority, size, -order, url))
 
     for key, priority in (
         ("playAddr", 3),
@@ -373,17 +404,31 @@ def extract_playback_urls(item_struct: dict[str, Any]) -> list[str]:
             if not isinstance(entry, dict):
                 continue
             play = entry.get("PlayAddr") or entry.get("playAddr") or {}
-            # Prefer the highest-quality variant advertised in bitrateInfo over the default stream.
-            add(play, 4, bitrate_size(entry))
-    # Dedupe, keep best priority/size first.
-    candidates.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
-    seen: set[str] = set()
-    result: list[str] = []
-    for _, _, _, url in candidates:
-        if url not in seen:
-            seen.add(url)
-            result.append(url)
-    return result
+            dash = str(entry.get("Format") or "").lower().startswith("dash")
+            # Prefer the highest-quality muxed variant advertised in bitrateInfo.
+            add(play, 4, bitrate_size(entry), dash=dash)
+    # 纯音频地址排在最末，仅供后续需要补音轨时使用，不会被当成主下载地址。
+    for entry in video.get("bitrateAudioInfo") or []:
+        if isinstance(entry, dict):
+            add(entry.get("UrlList") or entry, 1, int(entry.get("Bitrate") or 0), audio_only=True)
+    # Dedupe, keep best tier / priority / size first.
+    candidates.sort(key=lambda row: (row[0], row[1], row[2], row[3]), reverse=True)
+    return _dedupe_urls([row[4] for row in candidates])
+
+
+def extract_audio_urls(item_struct: dict[str, Any]) -> list[str]:
+    """Return standalone DASH audio URLs (bitrateAudioInfo), best quality first."""
+    if not isinstance(item_struct, dict):
+        return []
+    video = item_struct.get("video") or {}
+    if not isinstance(video, dict):
+        return []
+    entries = [e for e in (video.get("bitrateAudioInfo") or []) if isinstance(e, dict)]
+    entries.sort(key=lambda e: int(e.get("Bitrate") or 0), reverse=True)
+    urls: list[str] = []
+    for entry in entries:
+        urls.extend(_urls_from(entry.get("UrlList") or entry))
+    return _dedupe_urls(urls)
 
 
 def extract_item_struct(payload: Any) -> dict[str, Any] | None:

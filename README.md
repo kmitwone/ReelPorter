@@ -2,7 +2,7 @@
 
 基于 [CharlesPikachu/videodl](https://github.com/CharlesPikachu/videodl) 的本地视频下载控制面板。粘贴链接即可解析，勾选想要的单集，支持批量下载、整包下载和合集合并成一个 MP4。
 
-当前版本 **1.0.5**，最新改动见 [CHANGELOG.md](CHANGELOG.md) 与 [Releases](https://github.com/kmitwone/ReelPorter/releases)。
+当前版本 **1.0.6**，最新改动见 [CHANGELOG.md](CHANGELOG.md) 与 [Releases](https://github.com/kmitwone/ReelPorter/releases)。
 
 ## 下载
 
@@ -10,10 +10,10 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows 64 位（安装版） | [ReelPorter-1.0.5-windows-x64-setup.exe](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.5-windows-x64-setup.exe) | 双击安装到 `%LOCALAPPDATA%\Programs\ReelPorter`；带桌面/开始菜单快捷方式与卸载器。应用内「版本与更新」可直接拉新版 exe 覆盖，**不碰 `data/` 里的视频与任务库** |
-| Windows 64 位（免安装） | [ReelPorter-1.0.5-windows-x64-portable.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.5-windows-x64-portable.zip) | 解压即用，内置 Python、FFmpeg、N_m3u8DL-RE；适合放 U 盘或不希望写注册表 |
-| macOS（Intel + Apple 芯片） | [ReelPorter-1.0.5-macOS-universal.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.5-macOS-universal.zip) | 通用二进制，解压得到 `ReelPorter.app`，首次打开需在「系统设置 → 隐私与安全性」放行 |
-| Linux x86_64 | [ReelPorter-1.0.5-linux-x64.tar.gz](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.5-linux-x64.tar.gz) | 源码 + 一键建虚拟环境，约 2.4 MB；需自备 Python 3.10+ 与 FFmpeg，见下方「Linux 启动」 |
+| Windows 64 位（安装版） | [ReelPorter-1.0.6-windows-x64-setup.exe](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-windows-x64-setup.exe) | 双击安装到 `%LOCALAPPDATA%\Programs\ReelPorter`；带桌面/开始菜单快捷方式与卸载器。应用内「版本与更新」可直接拉新版 exe 覆盖，**不碰 `data/` 里的视频与任务库** |
+| Windows 64 位（免安装） | [ReelPorter-1.0.6-windows-x64-portable.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-windows-x64-portable.zip) | 解压即用，内置 Python、FFmpeg、N_m3u8DL-RE；适合放 U 盘或不希望写注册表 |
+| macOS（Intel + Apple 芯片） | [ReelPorter-1.0.6-macOS-universal.zip](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-macOS-universal.zip) | 通用二进制，解压得到 `ReelPorter.app`，首次打开需在「系统设置 → 隐私与安全性」放行 |
+| Linux x86_64 | [ReelPorter-1.0.6-linux-x64.tar.gz](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.6-linux-x64.tar.gz) | 源码 + 一键建虚拟环境，约 2.4 MB；需自备 Python 3.10+ 与 FFmpeg，见下方「Linux 启动」 |
 | Android（遥控端） | [ReelPorter-1.0.0-android-remote.apk](https://github.com/kmitwone/ReelPorter/releases/latest/download/ReelPorter-1.0.0-android-remote.apk) | 伴侣 App，连接电脑上开启的局域网模式面板，本身不下载 |
 
 校验值见 [SHA256SUMS.txt](https://github.com/kmitwone/ReelPorter/releases/latest/download/SHA256SUMS.txt)，全部产物在 [Releases](https://github.com/kmitwone/ReelPorter/releases) 页。
@@ -31,6 +31,7 @@
 - **合集合并**：按勾选顺序首尾拼接为一个 MP4。视频参数一致时无损 stream copy；分辨率 / 帧率 / 音频参数不一致时自动统一画布、帧率、采样率后重编码。
 - **合集展开**：自动展开哔哩哔哩「合集 / 系列 / 收藏夹」链接，以及解析器返回的多 P / 多视频结果。
 - **TikTok 短剧整剧展开**：粘贴 `tiktok.com/shortdrama/episode/...` 链接后，通过 TikTok 公开详情接口拉取完整剧集目录（按 `hasMore` / `cursor` 分页，自动去重、排序并报告缺集），一次显示整部剧。该示例《My Lottery Prize, Not My Brother's》的 74 集目录已验证。
+- **TikTok 有声合流优先**（1.0.6 修复）：TikTok 对部分剧集会同时下发体积更大的 DASH 纯视频流和带 AAC 音轨的合流 MP4；现在优先选合流 MP4，并携带多条候选地址自动回落，不再下出「画面正常但全集无声」的文件。
 - **视频库与磁盘同步**（1.0.5 新增）：打开视频库、窗口重新聚焦、保存/打开文件时都会比对磁盘；文件被移走、改名或删除后记录直接从库里移除，条数与占用统计同步变化。
 - **素材库**：已完成文件在浏览器内预览、单独保存、打开所在文件夹、ZIP 打包、删除。
 - **任务恢复**：任务与文件索引保存在本机 SQLite；服务重启时，排队任务继续执行，执行中的任务标记中断，已完成文件保留。任务卡片运行中显示「已用 xx」，结束后定格「耗时 xx」。
@@ -58,8 +59,8 @@ python3 -m venv .venv
 下载的 Linux 包里已经把上述步骤做成脚本：
 
 ```bash
-tar -xzf ReelPorter-1.0.5-linux-x64.tar.gz
-cd ReelPorter-1.0.5
+tar -xzf ReelPorter-1.0.6-linux-x64.tar.gz
+cd ReelPorter-1.0.6
 ./install.sh      # 只需一次：建 .venv 并装依赖
 ./start.sh        # 启动
 ```
@@ -189,8 +190,9 @@ python -m venv .venv
 
 ## 已验证的能力
 
-1.0.5 在 Windows 上做过完整验证，覆盖：
+1.0.6 在 Windows 上做过完整验证，覆盖：
 
+- TikTok 短剧选流修复：20 个无声文件（HEVC 纯视频）原地替换为 H.264 + AAC 合流 MP4，20/20 成功；全库 TikTok 文件无声数 0
 - 红果 App 通道匿名取全量分集（64 集剧集实测 64/64，网页端匿名仅 5/64）
 - 单任务多集并发与单文件分片并行：8 连接 / 9MB 逐字节一致、0 分片残留；任务总耗时 43.23s → 11.88s
 - 并发任务封面兜底、视频库与磁盘对账（真实库 137 → 87 条，移走与删除统一移除）
@@ -230,6 +232,7 @@ reelporter/
   fetcher.py           并行分片下载器（Range 多连接 + 顺序拼接 + 分片清理）
   hongguo_app.py       红果 App 通道（匿名设备签名、全量分集、CENC 密钥）
   hongguo.py           红果 Cookie 诊断
+  tiktok.py            TikTok 目录展开、Cookie 会话与合流优先选流
   merger.py            FFmpeg 无损拼接 / 统一参数重编码
   jobs.py              后台任务队列、多集并发、进度聚合、取消
   db.py                SQLite 持久化、视频库对账、封面兜底

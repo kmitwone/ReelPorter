@@ -143,6 +143,20 @@
 
 **验证**：同一 64 集剧集，App 通道匿名取到 64/64，与带完整 Cookie 的网页端持平。
 
+### 7. TikTok 短剧下载无声（选流缺陷修复）
+
+**现象**：`https://www.tiktok.com/shortdrama/episode/7721233700721234952/11` 这部剧下载的 20 集全部没有声音，网页原片正常有声。
+
+**原因**：TikTok 对部分剧集同时下发两类流——`bitrateInfo` 里的 DASH 分离视频流（`Format=dash`、URL 形如 `.../media-video-hvc1/`）和合流 MP4（`Format=mp4`，H.264 + AAC）。分离流的码率与 `DataSize` 反而更大（第 11 集 30,025,178 字节 vs 合流 20,188,750 字节），旧的 `extract_playback_urls` 只按优先级与体积排序，把纯视频 DASH 顶到第一位；音频单独在 `bitrateAudioInfo` 里，从未被使用，于是下出来的 HEVC MP4 一条音轨都没有。
+
+**修复**：
+- `reelporter/tiktok.py`：`extract_playback_urls` 改为分层排序——2=音视频合流、1=DASH 纯视频（仅兜底）、0=纯音频；同层再按清晰度排。新增 `_is_dash_media_url` 与 `extract_audio_urls`。
+- `reelporter/engine.py`：TikTok 解析出的 `VideoInfo` 携带 `playback_urls`，`_fast_fetch` 按顺序尝试候选直链，避开个别 CDN 节点 404。
+
+**验证与修复存量**：
+- 第 11 集端到端重下：`h264 + aac`，44.1kHz 双声道，186.5s / 20,188,750 字节；
+- 库内 20 个无声文件全部原地替换为带音轨的合流 MP4，20/20 成功，数据库文件大小同步；全库 TikTok 文件 `silent count = 0`。
+
 ---
 
 ## 三、尚未收口

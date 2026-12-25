@@ -1535,6 +1535,7 @@ class LazyResolver:
         )
         info.duration = data.get("duration") or item.get("duration")
         info.tiktok_video_id = video_id
+        info.playback_urls = data.get("playback_urls") or []
         return info
 
     def _resolve_tiktok(self, item: dict[str, Any], work_dir: Path) -> Any:
@@ -1570,6 +1571,7 @@ class LazyResolver:
         )
         info.duration = data.get("duration") or item.get("duration")
         info.tiktok_episode = item.get("episode")
+        info.playback_urls = data.get("playback_urls") or []
         return info
 
     def _lookup_hongguo_vid(self, item: dict[str, Any], series_id: str = "") -> str:
@@ -1842,25 +1844,33 @@ def _fast_fetch(
     def on_cancel() -> bool:
         return bool(cancel_check and cancel_check())
 
-    try:
-        return fetcher.fetch_file(
-            url,
-            dest,
-            headers=headers,
-            cookies=cookies,
-            proxies=proxies,
-            connections=connections,
-            progress_cb=on_progress,
-            cancel_cb=on_cancel,
-            label=str(getattr(info, "title", "")),
-        )
-    except fetcher.FetchCancelled as exc:
-        dest.unlink(missing_ok=True)
-        raise EngineError("下载已取消。", 499, "item_cancelled") from exc
-    except Exception as exc:
-        logger.warning("分片并行下载不可用，回落到普通下载（%s）：%s", url.split("?", 1)[0][:80], exc)
-        dest.unlink(missing_ok=True)
-        return None
+    # 首个地址可能只是备用的 CDN 域名（部分节点 HEAD/GET 会 404），
+    # 顺着 playback_urls 里的合流候选依次试，比整集失败重来稳得多。
+    candidates = [url]
+    for extra in (getattr(info, "playback_urls", None) or [])[:8]:
+        if extra and extra not in candidates and not tiktok._is_dash_media_url(extra, "audio"):
+            candidates.append(extra)
+    for candidate in candidates:
+        try:
+            return fetcher.fetch_file(
+                candidate,
+                dest,
+                headers=headers,
+                cookies=cookies,
+                proxies=proxies,
+                connections=connections,
+                progress_cb=on_progress,
+                cancel_cb=on_cancel,
+                label=str(getattr(info, "title", "")),
+            )
+        except fetcher.FetchCancelled as exc:
+            dest.unlink(missing_ok=True)
+            raise EngineError("下载已取消。", 499, "item_cancelled") from exc
+        except Exception as exc:
+            logger.warning("分片并行下载不可用，尝试下一个地址（%s）：%s", candidate.split("?", 1)[0][:80], exc)
+            dest.unlink(missing_ok=True)
+            continue
+    return None
 
 
 def download_one(
